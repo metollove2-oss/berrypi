@@ -27,6 +27,8 @@ import argparse
 import glob
 import json
 import os
+import faulthandler
+import signal
 import threading
 import time
 
@@ -230,7 +232,7 @@ class MotorLink:
         self.port = port or (ports[0] if ports else None)
         if self.port is None:
             raise SystemExit("아두이노를 찾을 수 없음: USB 연결 확인")
-        self.ser = serial.Serial(self.port, baud, timeout=0.5)
+        self.ser = serial.Serial(self.port, baud, timeout=0.5, write_timeout=0.2)
         time.sleep(2)                                   # 포트를 열면 아두이노가 재시작됨
         self.ser.reset_input_buffer()
         self.dist_mm, self.dist_t, self.emerg = None, 0.0, False   # [추가] 아두이노가 보낸 거리
@@ -261,9 +263,12 @@ class MotorLink:
     def send(self, text):
         self.ser.write(text.encode())
 
-    def close(self):
+    def close(self, stop=True):
         try:
-            self.send("M,0,0\n")
+            if stop:
+                self.send("M,0,0\n")
+        except OSError as exc:
+            print(f"Motor stop write failed: {exc}", flush=True)
         finally:
             self.ser.close()
 
@@ -358,7 +363,7 @@ def main():
     link.send(f"TH,{CAUTION_CM * 10},{DANGER_CM * 10},{EMERG_CM * 10}\n")   # [추가] 경고음 구간을 파이 설정과 맞춤
     S = dict(SETTINGS)
     S["trim"] = load_trim()                                  # [추가]
-    st = {"auto": False, "beat": 0.0, "view": None, "info": {}}
+    st = {"auto": False, "motor_fault": False, "beat": 0.0, "view": None, "info": {}}
     lock = threading.Lock()
 
     def loop():
@@ -372,6 +377,7 @@ def main():
                 if now - st["beat"] > 0.5:
                     st["auto"] = False                       # 웹 화면 신호가 끊김 → 정지
                 auto = st["auto"]
+                motor_fault = st["motor_fault"]
             mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
             line_x = find_line_x(mask, s["look"])
             probs = steer = None
@@ -394,21 +400,33 @@ def main():
             dist = link.distance_cm()
             zone = safety_zone(dist, zone, link.emerg)
             scale = safety_scale(dist, zone) if SAFETY else 1.0
-            if auto != armed:                                # 출발했을 때만 경고음 (정지 중엔 조용히)
-                link.send(f"ARM,{int(auto)}\n")
-                armed = auto
             moving = auto and steer is not None and scale > 0   # 선을 계속 놓치거나 위험 구간이면 정지
             if moving:
                 left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(steer)), trimmed(steer, s["trim"]))
             else:
                 left = right = 0.0
             cmd = to_command(left, right)
-            link.send(cmd)                                   # 매 프레임 전송 = 하트비트
+            if not motor_fault:
+                try:
+                    if auto != armed:
+                        armed = auto
+                        link.send(f"ARM,{int(armed)}\n")
+                    link.send(cmd)  # 매 프레임 전송 = 하트비트
+                except OSError as exc:
+                    print(f"Motor serial write failed: {exc}", flush=True)
+                    motor_fault = True
+                    with lock:
+                        st["motor_fault"] = True
+                        st["auto"] = False
+            if motor_fault:
+                cmd = "-"
+                moving = False
+                note = "MOTOR LINK ERROR - restart required"
             view = draw(frame, y0, mask, s["look"], line_x, probs, names, steer, mode, moving, note)
             view = draw_safety(view, zone, dist, frame.shape[1])        # [추가]
             with lock:
                 st["view"] = view
-                st["info"] = {"note": note, "cmd": cmd.strip(), "mode": mode, "moving": moving,
+                st["info"] = {"note": note, "cmd": cmd.strip(), "mode": mode, "moving": moving, "motor_fault": motor_fault,
                               "probs": None if probs is None else [round(float(v), 3) for v in probs],
                               "zone": zone, "dist": dist, "scale": round(scale, 2)}   # [추가]
 
@@ -436,7 +454,7 @@ def main():
     def api():
         d = request.get_json(silent=True) or {}
         with lock:
-            st["auto"], st["beat"] = bool(d.get("auto")), time.time()
+            st["auto"], st["beat"] = bool(d.get("auto")) and not st["motor_fault"], time.time()
             for k, v in (d.get("s") or {}).items():
                 if k in S:
                     if k == "trim" and float(v) != S[k]:
@@ -445,11 +463,17 @@ def main():
             return jsonify(st["info"])
 
     print(f"http://<Pi IP>:{PORT}")
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+        print(f"Thread dump: kill -USR1 {os.getpid()}", flush=True)
+
     try:
         app.run(host="0.0.0.0", port=PORT, threaded=True)
     finally:
-        link.close()
-        cam.stop()
+        try:
+            link.close(stop=not st["motor_fault"])
+        finally:
+            cam.stop()
 
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -486,6 +510,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()}};
  setInterval(async()=>{try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,s:S})})).json();
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}`;
+   if(r.motor_fault){auto=false;render()}
    showWarn(r);}catch(e){showWarn(null);}},100);
  // [추가] 충돌 경고 표시 (경고음은 아두이노)
  const T={SAFE:['안전','앞에 장애물 없음'], CAUTION:['주의 · 감속','앞에 물체가 있어 속도를 줄이는 중'],

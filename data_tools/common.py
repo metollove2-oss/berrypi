@@ -41,22 +41,23 @@ def to_command(left, right):
 
 class MotorLink:
     """아두이노(motor_serial.ino)에 'M,왼,오' 보내기. 0.5초 동안 명령이 없으면 아두이노가 스스로 정지"""
-    def __init__(self, port=None, baud=115200):
+    def __init__(self, port=None, baud=115200, write_timeout=None):
         import serial                                   # sudo apt install python3-serial
         ports = sorted(glob.glob("/dev/ttyACM*")) + sorted(glob.glob("/dev/ttyUSB*"))
         self.port = port or (ports[0] if ports else None)
         if self.port is None:
             raise SystemExit("아두이노를 찾을 수 없음: USB 연결 확인")
-        self.ser = serial.Serial(self.port, baud, timeout=0.5)
+        self.ser = serial.Serial(self.port, baud, timeout=0.5, write_timeout=write_timeout)
         time.sleep(2)                                   # 포트를 열면 아두이노가 재시작됨
         self.ser.reset_input_buffer()
 
     def send(self, text):
         self.ser.write(text.encode())
 
-    def close(self):
+    def close(self, stop=True):
         try:
-            self.send("M,0,0\n")
+            if stop:
+                self.send("M,0,0\n")
         finally:
             self.ser.close()
 
@@ -99,8 +100,8 @@ def open_camera():
     return Camera()
 
 
-def open_motor():
-    return MotorLink()
+def open_motor(write_timeout=None):
+    return MotorLink(write_timeout=write_timeout)
 
 
 # ---------------------------------------------------------------- 직진 보정

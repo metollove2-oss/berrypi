@@ -24,6 +24,9 @@ collect_cv.py - OpenCV로 선을 따라 달리며 학습 데이터 모으기 (�
 import argparse
 import json
 import random
+import faulthandler
+import os
+import signal
 import threading
 import time
 
@@ -208,7 +211,7 @@ def create_app(cam, link, bands, settings=None):
     from flask import Flask, Response, jsonify, request
     S = dict(settings or SETTINGS)
     S["trim"] = common.load_trim()                           # [추가]
-    st = {"auto": False, "rec": False, "beat": 0.0, "view": None, "info": {}, "recorder": None, "stop": False}
+    st = {"auto": False, "motor_fault": False, "rec": False, "beat": 0.0, "view": None, "info": {}, "recorder": None, "stop": False}
     lock = threading.Lock()
     driver = Driver(bands)
     kind = f"cv{bands}"
@@ -228,6 +231,7 @@ def create_app(cam, link, bands, settings=None):
                 if now - st["beat"] > common.HEARTBEAT:
                     st["auto"] = False                       # 웹 화면 신호가 끊김 → 정지
                 auto, rec = st["auto"], st["rec"]
+                motor_fault = st["motor_fault"]
                 if rec and st["recorder"] is None:
                     st["recorder"] = new_recorder(s)
                 if not rec:
@@ -235,16 +239,27 @@ def create_app(cam, link, bands, settings=None):
                 recorder = st["recorder"]
             r = driver.step(frame, s, now, auto)
             cmd = common.to_command(r["left"], r["right"])
-            link.send(cmd)                                   # 매 프레임 전송 = 하트비트
+            if not motor_fault:
+                try:
+                    link.send(cmd)  # 매 프레임 전송 = 하트비트
+                except OSError as exc:
+                    print(f"Motor serial write failed: {exc}", flush=True)
+                    motor_fault = True
+                    with lock:
+                        st["motor_fault"] = True
+                        st["auto"] = False
+            if motor_fault:
+                cmd = "-"
+                r["moving"] = r["recordable"] = False
             if recorder and r["recordable"] and now - last_save >= 1.0 / RECORD_FPS:
                 last_save = now
                 recorder.save(frame, r["steer"], r["speed"])   # 라벨 = 잡음 없는 OpenCV 조향
             count = recorder.count if recorder else 0
-            note = make_note(r, count)
+            note = "MOTOR LINK ERROR - restart required" if motor_fault else make_note(r, count)
             view = draw(frame, r, note)
             with lock:
                 st["view"] = view
-                st["info"] = {"note": note, "cmd": cmd.strip(), "moving": r["moving"], "frames": count,
+                st["info"] = {"note": note, "cmd": cmd.strip(), "moving": r["moving"], "motor_fault": motor_fault, "frames": count,
                               "folder": recorder.folder if recorder and count else "",
                               "cands": [n for _, _, n in r["bands"]]}
 
@@ -266,7 +281,7 @@ def create_app(cam, link, bands, settings=None):
     def api():
         d = request.get_json(silent=True) or {}
         with lock:
-            st["auto"], st["rec"], st["beat"] = bool(d.get("auto")), bool(d.get("rec")), time.time()
+            st["auto"], st["rec"], st["beat"] = bool(d.get("auto")) and not st["motor_fault"], bool(d.get("rec")), time.time()
             for k, v in (d.get("s") or {}).items():
                 if k in S:
                     if k == "trim" and float(v) != S[k]:
@@ -281,15 +296,23 @@ def main():
     ap = argparse.ArgumentParser(description="OpenCV로 달리며 학습 데이터 모으기")
     ap.add_argument("--bands", type=int, choices=[1, 3], default=BANDS, help="띠 개수 (1 = cv_lab 방식, 3 = 먼 곳까지)")
     args = ap.parse_args()
-    cam, link = common.open_camera(), common.open_motor()
+    cam, link = common.open_camera(), common.open_motor(write_timeout=0.2)
     app = create_app(cam, link, args.bands)
     threading.Thread(target=app.config["loop"], daemon=True).start()
     print(f"띠 {args.bands}개 · http://<Pi IP>:{PORT}  ·  저장 위치 {common.DATA_ROOT}/<날짜_시간>_cv{args.bands}")
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+        print(f"Thread dump: kill -USR1 {os.getpid()}", flush=True)
+
     try:
         app.run(host="0.0.0.0", port=PORT, threaded=True)
     finally:
-        link.close()
-        cam.close()
+        try:
+            link.close(stop=not app.config["state"]["motor_fault"])
+        except OSError as exc:
+            print(f"Motor close failed: {exc}", flush=True)
+        finally:
+            cam.close()
 
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -320,6 +343,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  $('go').onclick=()=>{auto=!auto;render()}; $('rec').onclick=()=>{rec=!rec;render()};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()} if(e.key==='r'||e.key==='R'){rec=!rec;render()}};
  setInterval(async()=>{try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,s:S})})).json();
+   if(r.motor_fault){auto=false;render()}
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장 ${r.folder?'→ '+r.folder.split('/').slice(-1)[0]:''}`;}catch(e){}},100);
  render();
 </script></body></html>"""
