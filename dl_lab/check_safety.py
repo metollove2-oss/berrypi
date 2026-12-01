@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""check_safety.py - 충돌 방지 부분 확인 (카메라 · 아두이노 없이)
+   python3 check_safety.py
+"""
+import threading
+import time
+
+import numpy as np
+
+import dl_lab as C
+
+ok = fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  [통과] {name}  {detail}")
+    else:
+        fail += 1
+        print(f"  [실패] {name}  {detail}")
+
+
+print("구간 safety_zone(거리cm, 이전 구간)")
+check("멀면 안전", C.safety_zone(50, "SAFE") == "SAFE")
+check("25cm 주의", C.safety_zone(25, "SAFE") == "CAUTION")
+check("10cm 위험", C.safety_zone(10, "SAFE") == "DANGER")
+check("5cm 비상", C.safety_zone(5, "SAFE") == "EMERG")
+check("센서 없음", C.safety_zone(None, "SAFE") == "NOSENSOR")
+check("아두이노 E,1 이면 비상", C.safety_zone(50, "SAFE", emerg=True) == "EMERG")
+check("31cm: 안전에서 오면 안전", C.safety_zone(31, "SAFE") == "SAFE")
+check("31cm: 주의에서 오면 주의 유지 (여유 3cm)", C.safety_zone(31, "CAUTION") == "CAUTION")
+check("16cm: 위험에서 오면 위험 유지", C.safety_zone(16, "DANGER") == "DANGER")
+check("19cm: 위험에서 벗어나 주의", C.safety_zone(19, "DANGER") == "CAUTION")
+
+print("\n속도 비율 safety_scale")
+check("안전 1.0", C.safety_scale(50, "SAFE") == 1.0)
+check("30cm 1.0", abs(C.safety_scale(30, "CAUTION") - 1.0) < 1e-9)
+check("22.5cm 0.7", abs(C.safety_scale(22.5, "CAUTION") - 0.7) < 1e-9)
+check("15cm 0.4", abs(C.safety_scale(15, "CAUTION") - 0.4) < 1e-9)
+check("위험 0", C.safety_scale(10, "DANGER") == 0.0)
+check("비상 0", C.safety_scale(5, "EMERG") == 0.0)
+check("센서 없음은 감속 안 함", C.safety_scale(None, "NOSENSOR") == 1.0)
+
+print("\nMotorLink 거리 읽기 (가짜 시리얼)")
+
+
+class FakeSerial:
+    def __init__(self, lines):
+        self.lines = [l.encode() + b"\n" for l in lines]
+
+    def readline(self):
+        if self.lines:
+            return self.lines.pop(0)
+        time.sleep(0.01)
+        return b""
+
+
+def run(lines):
+    link = C.MotorLink.__new__(C.MotorLink)            # 포트 열기 건너뜀
+    link.ser = FakeSerial(lines)
+    link.dist_mm, link.dist_t, link.emerg = None, 0.0, False
+    threading.Thread(target=link._reader, daemon=True).start()
+    time.sleep(0.15)
+    return link
+
+
+l = run(["READY", "R,2000", "R,253"])
+check("R,253 → 25.3cm", l.distance_cm() == 25.3, f"({l.distance_cm()})")
+l = run(["R,253", "R,-1"])
+check("R,-1 → 센서 없음", l.distance_cm() is None)
+l = run(["R,500", "E,1"])
+check("E,1 → 비상", l.emerg is True)
+l = run(["E,1", "E,0", "PONG", "R,abc"])
+check("E,0 해제 + 이상한 줄 무시", l.emerg is False and l.distance_cm() is None)
+l = run(["R,400"])
+time.sleep(C.SENSOR_STALE + 0.1)
+check("보고 끊기면 센서 없음", l.distance_cm() is None)
+
+print("\n화면 표시 draw_safety")
+try:
+    for z in C.ZONES:
+        v = C.draw_safety(np.zeros((240, 640, 3), np.uint8), z, 20.0 if z != "NOSENSOR" else None, 320)
+    check("모든 구간 그리기", v.shape == (240, 640, 3))
+except Exception as e:
+    check("모든 구간 그리기", False, repr(e))
+
+print(f"\n결과: 통과 {ok} / {ok + fail}")
