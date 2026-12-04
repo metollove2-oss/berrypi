@@ -209,7 +209,26 @@ def make_note(r, rec_count):
 
 
 # ---------------------------------------------------------------- 실행
-def create_app(cam, link, bands, settings=None):
+
+# [추가] 속도계 LCD (저장소 맨 위 speed_lcd.py, 파이 UART에 연결한 Serial LCD 1602)
+SPEED_LCD = True           # False면 LCD를 쓰지 않음
+
+
+def open_speed_lcd():
+    if not SPEED_LCD:
+        return None
+    try:
+        import os
+        import sys
+        sys.path.insert(0, os.path.dirname(common.HERE))
+        import speed_lcd
+        return speed_lcd.open_lcd()
+    except Exception as e:
+        print("속도계 LCD 사용 안 함:", e)
+        return None
+
+
+def create_app(cam, link, bands, settings=None, lcd=None):
     """웹 서버 + 주행 반복 (테스트에서는 가짜 cam · link를 넣음)"""
     from flask import Flask, Response, jsonify, request
     S = dict(settings or SETTINGS)
@@ -268,6 +287,8 @@ def create_app(cam, link, bands, settings=None):
             r = driver.step(frame, s, now, auto)
             cmd = common.to_command(r["left"], r["right"])
             link.send(cmd)                                   # 매 프레임 전송 = 하트비트
+            if lcd:
+                lcd.update(r["left"], r["right"])            # [추가] 속도계 LCD
             if recorder and r["recordable"] and now - last_save >= 1.0 / RECORD_FPS:
                 last_save = now
                 recorder.save(frame, r["steer"], r["speed"])   # 라벨 = 잡음 없는 OpenCV 조향
@@ -330,7 +351,8 @@ def main():
     ap.add_argument("--bands", type=int, choices=[1, 3], default=BANDS, help="띠 개수 (1 = cv_lab 방식, 3 = 먼 곳까지)")
     args = ap.parse_args()
     cam, link = common.open_camera(), common.open_motor()
-    app = create_app(cam, link, args.bands)
+    lcd = open_speed_lcd()                                   # [추가] 속도계 LCD
+    app = create_app(cam, link, args.bands, lcd=lcd)
     threading.Thread(target=app.config["loop"], daemon=True).start()
     threading.Thread(target=app.config["watchdog"], daemon=True).start()   # [추가] 카메라 멈춤 감시
     print(f"띠 {args.bands}개 · http://<Pi IP>:{PORT}  ·  저장 위치 {common.DATA_ROOT}/<날짜_시간>_cv{args.bands}")
@@ -341,6 +363,8 @@ def main():
     finally:
         link.close()
         cam.close()
+        if lcd:
+            lcd.close()
 
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">

@@ -51,8 +51,8 @@ LOST_STOP = 6              # 선을 놓친 동안 이 프레임 수 전까지는
                            # 이만큼 연속으로 못 찾으면 정지 (20fps에서 약 0.3초)
 # [추가] 충돌 방지 (거리 단위 cm). 아두이노 경고음 구간과 같게 맞춘다 (시작할 때 TH 명령으로 보냄)
 SAFETY = True              # False면 거리를 화면에만 보여 주고 감속 · 정지는 안 함
-CAUTION_CM = 20            # 주의: 이보다 가까우면 감속 (20cm → 100%, 9cm → SLOW_MIN)
-DANGER_CM = 9              # 위험: 이보다 가까우면 정지 (12cm 넘게 멀어지면 다시 출발)
+CAUTION_CM = 20            # 주의: 이보다 가까우면 감속 (20cm → 100%, 15cm → SLOW_MIN)
+DANGER_CM = 15             # 위험: 이보다 가까우면 정지 (18cm 넘게 멀어지면 다시 출발)
 EMERG_CM = 8               # 비상: 아두이노가 스스로 바퀴를 멈춤 (파이 명령과 상관없이)
 HYST_CM = 3                # 구간에서 나올 때 여유 (경계에서 깜빡임 방지)
 SLOW_MIN = 0.4             # 위험 경계 바로 앞에서의 속도 비율
@@ -603,7 +603,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <div><button id="go">출발 (Space)</button></div>
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
-<p style="color:#999;font-size:13px">MODEL = 모델로 주행 · HOLD = 선을 잠깐 놓쳐 하던 조향 · STOP = 선을 계속 놓쳐 정지 · 창을 닫으면 0.5초 안에 정지 · 20cm 안 감속, 9cm 안 정지, 8cm 안 아두이노 비상 정지</p>
+<p style="color:#999;font-size:13px">MODEL = 모델로 주행 · HOLD = 선을 잠깐 놓쳐 하던 조향 · STOP = 선을 계속 놓쳐 정지 · 창을 닫으면 0.5초 안에 정지 · 20cm 안 감속, 15cm 안 정지, 8cm 안 아두이노 비상 정지</p>
 <!--RECOVERY-->
 <script>
  const S = __S__, R = {speed:[0.05,0.7,0.05], thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1]};
