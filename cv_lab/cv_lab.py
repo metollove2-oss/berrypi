@@ -68,6 +68,35 @@ HYST_CM = 3                # 구간에서 나올 때 여유 (경계에서 깜빡
 SLOW_MIN = 0.4             # 위험 경계 바로 앞에서의 속도 비율
 SENSOR_STALE = 0.5         # 이 시간(초) 동안 거리 보고가 없으면 '센서 없음'
 
+
+# [추가] 속도계 LCD (저장소 맨 위 speed_lcd.py, 파이 UART에 연결한 Serial LCD 1602)
+SPEED_LCD = True           # False면 LCD를 쓰지 않음
+
+
+def open_speed_lcd():
+    if not SPEED_LCD:
+        return None
+    try:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import speed_lcd
+        return speed_lcd.open_lcd()
+    except Exception as e:
+        print("속도계 LCD 사용 안 함:", e)
+        return None
+
+
+# [추가] 탈선 복귀 (저장소 맨 위 recovery.py): 선을 계속 놓치면 정지 대신 후진해서 다시 찾기
+def load_recovery():
+    try:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import recovery
+        return recovery
+    except Exception as e:
+        print("탈선 복귀 사용 안 함 (recovery.py 없음):", e)
+        return None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data", time.strftime("%Y%m%d_%H%M%S") + "_lab")
 
@@ -397,6 +426,10 @@ def main():
     cam.start()
     time.sleep(1)
     link = MotorLink()
+    lcd = open_speed_lcd()                                   # [추가] 속도계 LCD (없으면 None)
+    rmod = load_recovery()                                   # [추가] 탈선 복귀
+    BP = rmod.load_params() if rmod else {}                  #   후진 매개변수 (웹 '탈선 복귀' 칸, recovery.json)
+    recov = rmod.Recovery() if rmod else None
     link.send(f"TH,{CAUTION_CM * 10},{DANGER_CM * 10},{EMERG_CM * 10}\n")   # [추가] 경고음 구간을 파이 설정과 맞춤
     S = dict(SETTINGS)
     S["trim"], S["center"], S["turn"] = load_trim(), load_center(), load_turn()   # [추가]
@@ -457,11 +490,13 @@ def main():
                 y0 = int(frame.shape[0] * s["roi_top"])
             prev_t = now
             lost = 0 if steer is not None else lost + 1
+            seen, seen_steer = steer is not None, steer      # [추가] 탈선 복귀용 (HOLD 전 값)
             holding = False
             if steer is not None:
                 last_steer = steer
             elif last_steer is not None and lost < LOST_STOP:
                 steer, holding = last_steer, True            # 잠깐 놓침: 하던 조향 그대로
+            rmode = recov.update(seen, seen_steer, steer is None, auto, now, BP) if recov else "none"   # [추가]
             # [추가] 충돌 방지: 거리 → 구간 → 속도 비율
             dist = link.distance_cm()
             zone = safety_zone(dist, zone, link.emerg)
@@ -473,12 +508,19 @@ def main():
             if testing and scale > 0:                        # [추가] 직진 시험: 선과 상관없이 조향 0 + trim
                 left, right = mix(s["speed"] * scale, trimmed(0.0, s["trim"]))
                 note = f"STRAIGHT TEST  trim {s['trim']:+.2f}"
+            elif auto and rmode == "back":                   # [추가] 탈선 복귀: 정해진 각도로 후진
+                left, right = mix(-BP["back_speed"], recov.steer)
+                note = recov.note(rmode, BP)
             elif moving:
                 left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(steer)), drive_steer(steer, s))
             else:
                 left = right = 0.0
+                if rmode in ("pause", "fail"):
+                    note = recov.note(rmode, BP)
             cmd = to_command(left, right)
             link.send(cmd)                                   # 매 프레임 전송 = 하트비트
+            if lcd:
+                lcd.update(left, right, zone, dist)          # [추가] 속도계 LCD
             clear = zone in ("SAFE", "NOSENSOR")             # [추가] 앞에 물체가 찍힌 장면은 학습 데이터에서 뺌
             if rec and moving and not holding and clear and now - last_save >= 1.0 / RECORD_FPS:   # 선을 본 장면만 저장
                 last_save = now
@@ -500,7 +542,8 @@ def main():
                 st["view"] = view
                 st["info"] = {"x": x, "err": err, "steer": steer, "cmd": cmd.strip(), "moving": moving,
                               "lost": lost, "frames": st["frames"], "note": note,
-                              "zone": zone, "dist": dist, "scale": round(scale, 2)}   # [추가]
+                              "zone": zone, "dist": dist, "scale": round(scale, 2),   # [추가]
+                              "back": rmode, "tries": recov.tries if recov else 0}       # [추가] 탈선 복귀
 
     threading.Thread(target=loop, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()   # [추가]
@@ -518,7 +561,7 @@ def main():
 
     @app.route("/")
     def index():
-        return PAGE.replace("__S__", json.dumps(S))
+        return PAGE.replace("__S__", json.dumps(S)).replace("<!--RECOVERY-->", rmod.panel_html(BP) if rmod else "")
 
     @app.route("/frame")
     def frame_jpg():
@@ -537,6 +580,8 @@ def main():
     @app.route("/api", methods=["POST"])
     def api():
         d = request.get_json(silent=True) or {}
+        if rmod:
+            rmod.apply_web(BP, d.get("b"))                   # [추가] 탈선 복귀 매개변수 (따로 받음)
         with lock:
             st["auto"], st["rec"], st["beat"] = bool(d.get("auto")), bool(d.get("rec")), time.time()
             for k, v in (d.get("s") or {}).items():
@@ -560,6 +605,8 @@ def main():
         app.run(host="0.0.0.0", port=PORT, threaded=True)
     finally:
         link.close()
+        if lcd:
+            lcd.close()
         cam.stop()
 
 
@@ -586,10 +633,11 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <div><button id="go">출발 (Space)</button><button id="rec">녹화 (R)</button><button id="test" style="background:#8e24aa">직진 시험 2초 (T)</button></div>
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
-<p style="color:#999;font-size:13px">창을 닫거나 연결이 끊기면 0.5초 안에 정지 · 선을 잠깐 놓치면 하던 대로(HOLD), 6프레임 연속 놓치면 정지 · 20cm 안 감속, 9cm 안 정지, 8cm 안 아두이노 비상 정지<br>
+<p style="color:#999;font-size:13px">창을 닫거나 연결이 끊기면 0.5초 안에 정지 · 선을 잠깐 놓치면 하던 대로(HOLD), 6프레임 연속 놓치면 후진해서 다시 찾기 (아래 탈선 복귀 칸, 끄면 정지) · 20cm 안 감속, 9cm 안 정지, 8cm 안 아두이노 비상 정지<br>
 직진 보정: 차를 바닥에 놓고 '직진 시험' → 왼쪽으로 쏠리면 trim을 + 쪽, 오른쪽으로 쏠리면 − 쪽으로 (자동 저장, 다른 도구도 같은 값)<br>
 커브 세기(turn): 화살표만큼 안 꺾이면 올리기 (1.5 = 바퀴 속도 차이 1.5배, 라벨은 그대로) · 지그재그가 생기면 내리기<br>
 카메라 중심 보정: 차를 직선 선 한가운데 똑바로 두고 err가 0 근처가 되도록 center를 움직이기 (노란 선이 빨간 점에 오면 됨)</p>
+<!--RECOVERY-->
 <script>
  const S = __S__, R = {thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], kp:[0,3,0.1], kd:[0,3,0.1], speed:[0.05,0.7,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1], center:[-0.5,0.5,0.01]};
  let auto=false, rec=false, test=false; const $=id=>document.getElementById(id);
@@ -598,9 +646,9 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  const render=()=>{$('go').textContent=auto?'정지 (Space)':'출발 (Space)'; $('go').classList.toggle('on',auto); $('rec').classList.toggle('on',rec); $('rec').textContent=rec?'녹화 중지 (R)':'녹화 (R)';};
  $('go').onclick=()=>{auto=!auto;render()}; $('rec').onclick=()=>{rec=!rec;render()}; $('test').onclick=()=>{test=true};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()} if(e.key==='r'||e.key==='R'){rec=!rec;render()} if(e.key==='t'||e.key==='T'){test=true}};
- (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,test,s:S})})).json(); test=false;
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,test,s:S,b:(typeof B!=='undefined'?B:{})})})).json(); test=false;
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장`;
-   showWarn(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+   showWarn(r); window.showBack&&showBack(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
  // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
  (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
    v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();
