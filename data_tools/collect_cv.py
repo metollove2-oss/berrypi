@@ -24,9 +24,6 @@ collect_cv.py - OpenCV로 선을 따라 달리며 학습 데이터 모으기 (�
 import argparse
 import json
 import random
-import faulthandler
-import os
-import signal
 import threading
 import time
 
@@ -36,6 +33,7 @@ import numpy as np
 import common
 
 PORT = 8000
+CAM_STALL = 2.0            # [추가] 카메라가 이 시간(초) 넘게 사진을 안 주면 경고
 SETTINGS = {               # 웹 화면 슬라이더로 바꾸는 값 (처음 값)
     "thresh": 80,          # 밝기 문턱: 이보다 어두우면 선
     "roi_top": 0.45,       # 위쪽에서 버리는 비율
@@ -44,6 +42,8 @@ SETTINGS = {               # 웹 화면 슬라이더로 바꾸는 값 (처음 �
     "kd": 0.5,
     "speed": 0.35,
     "trim": 0.0,           # [추가] 직진 보정 (시작할 때 ../motor_trim.json 값으로 바뀜)
+    "turn": 1.0,           # [추가] 커브 세기 배율 (바퀴에만, 라벨은 그대로)
+    "center": 0.0,         # [추가] 카메라 중심 보정 (라벨에도 반영, cv_lab에서 맞춘 값)
     "noise": 0.0,          # 주행 조향에 더하는 잡음 크기 (0 = 끔, 참고 0.1 ~ 0.3)
 }
 BANDS = 3                  # 띠 개수 기본값 (1 또는 3), --bands로 바꿈
@@ -137,7 +137,7 @@ class Driver:
         x, bands = find_line(mask, s["look"], self.bands, self.last_x)
         steer = err = None
         if x is not None:
-            err = line_error(x, frame.shape[1])
+            err = line_error(x, frame.shape[1]) - s.get("center", 0.0)   # [추가] 카메라 중심 보정
             dt = now - self.prev_t if (self.lost == 0 and self.prev_t is not None) else 0.0
             steer = pd_steer(err, self.prev_err, dt, s["kp"], s["kd"])
             self.prev_err, self.last_x, self.last_steer = err, x, steer
@@ -159,8 +159,8 @@ class Driver:
             self.noise = 0.0
         moving = auto and drive is not None
         speed = s["speed"] * (1 - SLOWDOWN * abs(drive)) if moving else 0.0
-        left, right = common.mix(speed, common.trimmed(drive, s.get("trim", 0.0))) if moving else (0.0, 0.0)
-        return {"mask": mask, "y0": y0, "x": x, "bands": bands, "err": err, "steer": steer, "drive": drive,
+        left, right = common.mix(speed, common.drive_steer(drive, s)) if moving else (0.0, 0.0)
+        return {"mask": mask, "y0": y0, "x": x, "bands": bands, "err": err, "center": s.get("center", 0.0), "steer": steer, "drive": drive,
                 "noise": self.noise if steer is not None and s.get("noise", 0) > 0 else 0.0,
                 "holding": holding, "lost": self.lost, "moving": moving, "speed": speed,
                 "left": left, "right": right, "recordable": moving and steer is not None}
@@ -180,6 +180,9 @@ def draw(frame, r, note):
         if x is not None:
             cv2.circle(view, (int(x), y0 + (b0 + b1) // 2), 5, (0, 0, 255), -1)  # 고른 선 (빨강)
     cv2.line(view, (w // 2, y0), (w // 2, h), (255, 255, 255), 1)              # 화면 중심
+    if abs(r.get("center", 0.0)) > 1e-3:                                         # [추가] 카메라 중심 보정선 (노랑)
+        cx = int(w / 2 * (1 + r["center"]))
+        cv2.line(view, (cx, y0), (cx, h), (0, 255, 255), 1)
     if r["x"] is not None:
         cv2.line(view, (int(r["x"]), y0), (int(r["x"]), h), (0, 0, 255), 1)     # 띠들의 가중 평균 x
     if r["steer"] is not None:                                                   # 라벨 (초록)
@@ -210,8 +213,8 @@ def create_app(cam, link, bands, settings=None):
     """웹 서버 + 주행 반복 (테스트에서는 가짜 cam · link를 넣음)"""
     from flask import Flask, Response, jsonify, request
     S = dict(settings or SETTINGS)
-    S["trim"] = common.load_trim()                           # [추가]
-    st = {"auto": False, "motor_fault": False, "rec": False, "beat": 0.0, "view": None, "info": {}, "recorder": None, "stop": False}
+    S["trim"], S["center"], S["turn"] = common.load_trim(), common.load_center(), common.load_turn()   # [추가]
+    st = {"auto": False, "rec": False, "beat": 0.0, "view": None, "info": {}, "recorder": None, "stop": False}
     lock = threading.Lock()
     driver = Driver(bands)
     kind = f"cv{bands}"
@@ -222,16 +225,41 @@ def create_app(cam, link, bands, settings=None):
             "record_fps": RECORD_FPS}, "opencv": s})
 
     def loop():
+        """[추가] 주행 반복이 오류로 죽으면 (예전엔 화면 · 바퀴가 그대로 멈춤) 오류를 터미널에 보이고 다시 시작"""
+        import traceback
+        while not st.get("stop"):
+            try:
+                loop_body()
+                return
+            except Exception:
+                traceback.print_exc()
+                print("주행 반복 오류 → 1초 뒤 다시 시작 (위 메시지를 확인)")
+                time.sleep(1)
+
+    def watchdog():
+        """[추가] 카메라가 사진을 안 주면 터미널에 알림 (웹 화면 글자에도 표시)"""
+        warned = False
+        while not st.get("stop"):
+            stall = time.time() - st.get("frame_t", time.time())
+            if stall > CAM_STALL and not warned:
+                print(f"[경고] 카메라가 {stall:.0f}초째 사진을 안 줌: 전원 부족 · 카메라 케이블 · 과열 확인 (vcgencmd get_throttled, dmesg)")
+                warned = True
+            elif stall <= CAM_STALL and warned:
+                print("[알림] 카메라 다시 동작")
+                warned = False
+            time.sleep(0.5)
+
+    def loop_body():
         last_save = 0.0
         while not st["stop"]:
             frame = cam.read()
+            st["frame_t"] = time.time()                  # [추가] 카메라 마지막 사진 시각 (멈춤 감시)
             now = time.time()
             with lock:
                 s = dict(S)
                 if now - st["beat"] > common.HEARTBEAT:
                     st["auto"] = False                       # 웹 화면 신호가 끊김 → 정지
                 auto, rec = st["auto"], st["rec"]
-                motor_fault = st["motor_fault"]
                 if rec and st["recorder"] is None:
                     st["recorder"] = new_recorder(s)
                 if not rec:
@@ -239,36 +267,36 @@ def create_app(cam, link, bands, settings=None):
                 recorder = st["recorder"]
             r = driver.step(frame, s, now, auto)
             cmd = common.to_command(r["left"], r["right"])
-            if not motor_fault:
-                try:
-                    link.send(cmd)  # 매 프레임 전송 = 하트비트
-                except OSError as exc:
-                    print(f"Motor serial write failed: {exc}", flush=True)
-                    motor_fault = True
-                    with lock:
-                        st["motor_fault"] = True
-                        st["auto"] = False
-            if motor_fault:
-                cmd = "-"
-                r["moving"] = r["recordable"] = False
+            link.send(cmd)                                   # 매 프레임 전송 = 하트비트
             if recorder and r["recordable"] and now - last_save >= 1.0 / RECORD_FPS:
                 last_save = now
                 recorder.save(frame, r["steer"], r["speed"])   # 라벨 = 잡음 없는 OpenCV 조향
             count = recorder.count if recorder else 0
-            note = "MOTOR LINK ERROR - restart required" if motor_fault else make_note(r, count)
+            note = make_note(r, count)
             view = draw(frame, r, note)
             with lock:
                 st["view"] = view
-                st["info"] = {"note": note, "cmd": cmd.strip(), "moving": r["moving"], "motor_fault": motor_fault, "frames": count,
+                st["info"] = {"note": note, "cmd": cmd.strip(), "moving": r["moving"], "frames": count,
                               "folder": recorder.folder if recorder and count else "",
                               "cands": [n for _, _, n in r["bands"]]}
 
     app = Flask(__name__)
     app.config["state"], app.config["lock"], app.config["loop"] = st, lock, loop
+    app.config["watchdog"] = watchdog                       # [추가]
 
     @app.route("/")
     def index():
         return PAGE.replace("__S__", json.dumps(S)).replace("__BANDS__", str(bands))
+
+    @app.route("/frame")
+    def frame_jpg():
+        """[추가] 최신 화면 한 장. 브라우저가 한 장 받을 때마다 다음 장을 요청 → 쌓이는 지연 없음"""
+        with lock:
+            v = st["view"]
+        if v is None:
+            return Response(status=503)
+        ok, jpg = cv2.imencode(".jpg", v, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        return Response(jpg.tobytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.route("/stream")
     def video():
@@ -281,13 +309,18 @@ def create_app(cam, link, bands, settings=None):
     def api():
         d = request.get_json(silent=True) or {}
         with lock:
-            st["auto"], st["rec"], st["beat"] = bool(d.get("auto")) and not st["motor_fault"], bool(d.get("rec")), time.time()
+            st["auto"], st["rec"], st["beat"] = bool(d.get("auto")), bool(d.get("rec")), time.time()
             for k, v in (d.get("s") or {}).items():
                 if k in S:
-                    if k == "trim" and float(v) != S[k]:
-                        common.save_trim(v)                         # [추가] trim은 파일에 저장
+                    if k in ("trim", "center", "turn") and float(v) != S[k]:
+                        common.save_calib(k, v)                     # [추가] trim · center는 파일에 저장
                     S[k] = float(v)
-            return jsonify(st["info"])
+            info = dict(st["info"])
+            stall = time.time() - st.get("frame_t", time.time())
+            if stall > CAM_STALL:                            # [추가] 카메라 멈춤 표시
+                info["note"] = f"카메라 응답 없음 {stall:.0f}초째 (터미널 메시지 확인)"
+                info["cam_stall"] = round(stall, 1)
+            return jsonify(info)
 
     return app
 
@@ -296,23 +329,18 @@ def main():
     ap = argparse.ArgumentParser(description="OpenCV로 달리며 학습 데이터 모으기")
     ap.add_argument("--bands", type=int, choices=[1, 3], default=BANDS, help="띠 개수 (1 = cv_lab 방식, 3 = 먼 곳까지)")
     args = ap.parse_args()
-    cam, link = common.open_camera(), common.open_motor(write_timeout=0.2)
+    cam, link = common.open_camera(), common.open_motor()
     app = create_app(cam, link, args.bands)
     threading.Thread(target=app.config["loop"], daemon=True).start()
+    threading.Thread(target=app.config["watchdog"], daemon=True).start()   # [추가] 카메라 멈춤 감시
     print(f"띠 {args.bands}개 · http://<Pi IP>:{PORT}  ·  저장 위치 {common.DATA_ROOT}/<날짜_시간>_cv{args.bands}")
-    if hasattr(signal, "SIGUSR1"):
-        faulthandler.register(signal.SIGUSR1, all_threads=True)
-        print(f"Thread dump: kill -USR1 {os.getpid()}", flush=True)
-
     try:
+        import logging
+        logging.getLogger("werkzeug").setLevel(logging.ERROR)   # [추가] 요청마다 찍히는 로그 끄기 (경고 · 오류 메시지가 묻히지 않게)
         app.run(host="0.0.0.0", port=PORT, threaded=True)
     finally:
-        try:
-            link.close(stop=not app.config["state"]["motor_fault"])
-        except OSError as exc:
-            print(f"Motor close failed: {exc}", flush=True)
-        finally:
-            cam.close()
+        link.close()
+        cam.close()
 
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -327,7 +355,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  .help{color:#999;font-size:13px;max-width:640px;line-height:1.5}
 </style></head><body>
 <h3>collect_cv · 띠 __BANDS__개 · 왼쪽 = 카메라, 오른쪽 = 이진화</h3>
-<img src="/stream">
+<img id="video" alt="카메라 화면">
 <div><button id="go">출발 (Space)</button><button id="rec">녹화 (R)</button></div>
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
@@ -335,16 +363,18 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 힌트: noise는 OpenCV가 noise 0으로 안정적으로 돌 때 0.1부터 (LOST · 주황 띠가 늘면 낮추기)<br>
 선을 본 장면만 1초에 10장 저장 · 녹화를 끄고 다시 켜면 새 폴더 · 창을 닫으면 0.5초 안에 정지</p>
 <script>
- const S = __S__, R = {thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], kp:[0,3,0.1], kd:[0,3,0.1], speed:[0.05,0.7,0.05], noise:[0,0.5,0.05], trim:[-0.3,0.3,0.01]};
+ const S = __S__, R = {thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], kp:[0,3,0.1], kd:[0,3,0.1], speed:[0.05,0.7,0.05], noise:[0,0.5,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1], center:[-0.5,0.5,0.01]};
  let auto=false, rec=false; const $=id=>document.getElementById(id);
  $('sliders').innerHTML = Object.keys(R).map(k=>`<div class="sl"><span>${k}</span><input id="${k}" type="range" min="${R[k][0]}" max="${R[k][1]}" step="${R[k][2]}" value="${S[k]}"><b id="${k}v">${S[k]}</b></div>`).join('');
  Object.keys(R).forEach(k=>$(k).oninput=()=>{S[k]=Number($(k).value); $(k+'v').textContent=S[k];});
  const render=()=>{$('go').textContent=auto?'정지 (Space)':'출발 (Space)'; $('go').classList.toggle('on',auto); $('rec').classList.toggle('on',rec); $('rec').textContent=rec?'녹화 중지 (R)':'녹화 (R)';};
  $('go').onclick=()=>{auto=!auto;render()}; $('rec').onclick=()=>{rec=!rec;render()};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()} if(e.key==='r'||e.key==='R'){rec=!rec;render()}};
- setInterval(async()=>{try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,s:S})})).json();
-   if(r.motor_fault){auto=false;render()}
-   $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장 ${r.folder?'→ '+r.folder.split('/').slice(-1)[0]:''}`;}catch(e){}},100);
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,s:S})})).json();
+   $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장 ${r.folder?'→ '+r.folder.split('/').slice(-1)[0]:''}`;}catch(e){} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+ // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
+ (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
+   v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();
  render();
 </script></body></html>"""
 

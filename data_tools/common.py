@@ -41,23 +41,29 @@ def to_command(left, right):
 
 class MotorLink:
     """아두이노(motor_serial.ino)에 'M,왼,오' 보내기. 0.5초 동안 명령이 없으면 아두이노가 스스로 정지"""
-    def __init__(self, port=None, baud=115200, write_timeout=None):
+    def __init__(self, port=None, baud=115200):
         import serial                                   # sudo apt install python3-serial
         ports = sorted(glob.glob("/dev/ttyACM*")) + sorted(glob.glob("/dev/ttyUSB*"))
         self.port = port or (ports[0] if ports else None)
         if self.port is None:
             raise SystemExit("아두이노를 찾을 수 없음: USB 연결 확인")
-        self.ser = serial.Serial(self.port, baud, timeout=0.5, write_timeout=write_timeout)
+        self.ser = serial.Serial(self.port, baud, timeout=0.5)
         time.sleep(2)                                   # 포트를 열면 아두이노가 재시작됨
         self.ser.reset_input_buffer()
 
     def send(self, text):
-        self.ser.write(text.encode())
-
-    def close(self, stop=True):
+        if not self.ser.is_open:                        # [추가] Ctrl + C로 끌 때 포트를 닫은 뒤에 오는 전송은 무시
+            return
         try:
-            if stop:
-                self.send("M,0,0\n")
+            self.ser.write(text.encode())
+        except Exception as e:                          # USB가 빠지는 등: 한 번만 알리고 계속
+            if not getattr(self, "_warned", False):
+                print("아두이노로 보내기 실패:", e)
+                self._warned = True
+
+    def close(self):
+        try:
+            self.send("M,0,0\n")
         finally:
             self.ser.close()
 
@@ -100,8 +106,8 @@ def open_camera():
     return Camera()
 
 
-def open_motor(write_timeout=None):
-    return MotorLink(write_timeout=write_timeout)
+def open_motor():
+    return MotorLink()
 
 
 # ---------------------------------------------------------------- 직진 보정
@@ -109,28 +115,56 @@ def open_motor(write_timeout=None):
 #   모터 명령에만 더하고 라벨(학습 데이터)에는 넣지 않음. 웹 화면 trim 슬라이더로 맞추면
 #   저장소 맨 위 motor_trim.json에 저장 → cv_lab · data_tools · dl_lab이 같은 값을 씀
 #   + = 오른쪽으로 보정 (왼쪽으로 쏠릴 때), − = 왼쪽으로 보정 (오른쪽으로 쏠릴 때)
+#   center (카메라 중심 보정): 차를 직선 선 한가운데 두었을 때 빨간 점이 있는 위치 (−1 ~ 1). 같은 파일에 저장
+#     카메라가 살짝 돌아가 달려 있으면 똑바로 가는데도 선이 화면 가운데가 아닌 곳에 보이므로, 그 위치를 오차 0으로 본다
 TRIM_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "motor_trim.json")
 
 
-def load_trim():
+def load_calib():
+    """motor_trim.json 전체 (trim: 직진 보정, center: 카메라 중심 보정)"""
     try:
         with open(TRIM_FILE, encoding="utf-8") as f:
-            return float(json.load(f)["trim"])
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
     except Exception:
-        return 0.0
+        return {}
+
+
+def load_trim():
+    return float(load_calib().get("trim", 0.0))
+
+
+def load_center():
+    return float(load_calib().get("center", 0.0))
+
+
+def save_calib(key, value):
+    d = load_calib()
+    d[key] = round(float(value), 3)
+    try:
+        with open(TRIM_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+    except OSError as e:
+        print(f"{key} 저장 실패:", e)
 
 
 def save_trim(value):
-    try:
-        with open(TRIM_FILE, "w", encoding="utf-8") as f:
-            json.dump({"trim": round(float(value), 3)}, f)
-    except OSError as e:
-        print("trim 저장 실패:", e)
+    save_calib("trim", value)
 
 
 def trimmed(steer, trim):
     """주행용 조향 = 조향 + trim (−1 ~ 1)"""
     return max(-1.0, min(1.0, steer + trim))
+
+
+def load_turn():
+    return float(load_calib().get("turn", 1.0))
+
+
+def drive_steer(steer, s):
+    """[추가] 바퀴에 보낼 조향 = 조향 × turn + trim (−1 ~ 1). 라벨(학습 데이터)에는 안 들어감
+    turn: 커브에서 바퀴 속도 차이를 키우는 배율 (1 = 그대로, 1.5 = 1.5배 더 꺾음). 같은 파일에 저장"""
+    return max(-1.0, min(1.0, steer * s.get("turn", 1.0) + s.get("trim", 0.0)))
 
 # ---------------------------------------------------------------- 저장
 class Recorder:

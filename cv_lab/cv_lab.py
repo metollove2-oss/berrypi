@@ -31,8 +31,6 @@ import csv
 import glob
 import json
 import os
-import faulthandler
-import signal
 import threading
 import time
 
@@ -43,6 +41,7 @@ import numpy as np
 SIZE = (320, 240)          # 카메라 해상도 (가로, 세로)
 ROTATE_180 = True          # 카메라를 거꾸로 달았으면 True (화면이 뒤집혀 보이면 반대로)
 PORT = 8000
+CAM_STALL = 2.0            # [추가] 카메라가 이 시간(초) 넘게 사진을 안 주면 경고
 SETTINGS = {               # 웹 화면 슬라이더로 바꾸는 값 (처음 값)
     "thresh": 80,          # 밝기 문턱: 이보다 어두우면 선
     "roi_top": 0.45,       # 위쪽에서 버리는 비율
@@ -51,6 +50,8 @@ SETTINGS = {               # 웹 화면 슬라이더로 바꾸는 값 (처음 �
     "kd": 0.5,
     "speed": 0.35,
     "trim": 0.0,           # [추가] 직진 보정 (시작할 때 motor_trim.json 값으로 바뀜)
+    "turn": 1.0,           # [추가] 커브 세기 배율: 바퀴 속도 차이 × turn (시작할 때 motor_trim.json 값)
+    "center": 0.0,         # [추가] 카메라 중심 보정 (시작할 때 motor_trim.json 값으로 바뀜)
 }
 STRAIGHT_TEST = 2.0        # [추가] '직진 시험' 버튼: 카메라 무시하고 조향 0(+ trim)으로 이 시간(초)만큼 달림
 SLOWDOWN = 0.4             # 꺾을 때 속도 줄이기: 실제 속도 = 속도 × (1 − SLOWDOWN × |조향|)
@@ -60,8 +61,8 @@ RECORD_FPS = 10
 
 # [추가] 충돌 방지 (거리 단위 cm). 아두이노 경고음 구간과 같게 맞춘다 (시작할 때 TH 명령으로 보냄)
 SAFETY = True              # False면 거리를 화면에만 보여 주고 감속 · 정지는 안 함
-CAUTION_CM = 30            # 주의: 이보다 가까우면 감속 (30cm → 100%, 15cm → SLOW_MIN)
-DANGER_CM = 15             # 위험: 이보다 가까우면 정지 (멀어지면 다시 출발)
+CAUTION_CM = 20            # 주의: 이보다 가까우면 감속 (20cm → 100%, 9cm → SLOW_MIN)
+DANGER_CM = 9              # 위험: 이보다 가까우면 정지 (12cm 넘게 멀어지면 다시 출발)
 EMERG_CM = 8               # 비상: 아두이노가 스스로 바퀴를 멈춤 (파이 명령과 상관없이)
 HYST_CM = 3                # 구간에서 나올 때 여유 (경계에서 깜빡임 방지)
 SLOW_MIN = 0.4             # 위험 경계 바로 앞에서의 속도 비율
@@ -167,28 +168,56 @@ def to_command(left, right):
 #   모터 명령에만 더하고 라벨(학습 데이터)에는 넣지 않음. 웹 화면 trim 슬라이더로 맞추면
 #   저장소 맨 위 motor_trim.json에 저장 → cv_lab · data_tools · dl_lab이 같은 값을 씀
 #   + = 오른쪽으로 보정 (왼쪽으로 쏠릴 때), − = 왼쪽으로 보정 (오른쪽으로 쏠릴 때)
+#   center (카메라 중심 보정): 차를 직선 선 한가운데 두었을 때 빨간 점이 있는 위치 (−1 ~ 1). 같은 파일에 저장
+#     카메라가 살짝 돌아가 달려 있으면 똑바로 가는데도 선이 화면 가운데가 아닌 곳에 보이므로, 그 위치를 오차 0으로 본다
 TRIM_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "motor_trim.json")
 
 
-def load_trim():
+def load_calib():
+    """motor_trim.json 전체 (trim: 직진 보정, center: 카메라 중심 보정)"""
     try:
         with open(TRIM_FILE, encoding="utf-8") as f:
-            return float(json.load(f)["trim"])
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
     except Exception:
-        return 0.0
+        return {}
+
+
+def load_trim():
+    return float(load_calib().get("trim", 0.0))
+
+
+def load_center():
+    return float(load_calib().get("center", 0.0))
+
+
+def save_calib(key, value):
+    d = load_calib()
+    d[key] = round(float(value), 3)
+    try:
+        with open(TRIM_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+    except OSError as e:
+        print(f"{key} 저장 실패:", e)
 
 
 def save_trim(value):
-    try:
-        with open(TRIM_FILE, "w", encoding="utf-8") as f:
-            json.dump({"trim": round(float(value), 3)}, f)
-    except OSError as e:
-        print("trim 저장 실패:", e)
+    save_calib("trim", value)
 
 
 def trimmed(steer, trim):
     """주행용 조향 = 조향 + trim (−1 ~ 1)"""
     return max(-1.0, min(1.0, steer + trim))
+
+
+def load_turn():
+    return float(load_calib().get("turn", 1.0))
+
+
+def drive_steer(steer, s):
+    """[추가] 바퀴에 보낼 조향 = 조향 × turn + trim (−1 ~ 1). 라벨(학습 데이터)에는 안 들어감
+    turn: 커브에서 바퀴 속도 차이를 키우는 배율 (1 = 그대로, 1.5 = 1.5배 더 꺾음). 같은 파일에 저장"""
+    return max(-1.0, min(1.0, steer * s.get("turn", 1.0) + s.get("trim", 0.0)))
 
 
 # ---------------------------------------------------------------------
@@ -230,7 +259,7 @@ def safety_scale(dist_cm, zone):
     if zone in ("DANGER", "EMERG"):
         return 0.0
     if zone == "CAUTION" and dist_cm is not None:
-        t = (dist_cm - DANGER_CM) / (CAUTION_CM - DANGER_CM)    # 15cm → 0, 30cm → 1
+        t = (dist_cm - DANGER_CM) / (CAUTION_CM - DANGER_CM)    # 위험 경계 → 0, 주의 경계 → 1
         return SLOW_MIN + (1 - SLOW_MIN) * max(0.0, min(1.0, t))
     return 1.0                                           # SAFE, NOSENSOR (센서 없음은 화면 경고만)
 
@@ -242,7 +271,7 @@ class MotorLink:
         self.port = port or (ports[0] if ports else None)
         if self.port is None:
             raise SystemExit("아두이노를 찾을 수 없음: USB 연결 확인")
-        self.ser = serial.Serial(self.port, baud, timeout=0.5, write_timeout=0.2)
+        self.ser = serial.Serial(self.port, baud, timeout=0.5)
         time.sleep(2)                                   # 포트를 열면 아두이노가 재시작됨
         self.ser.reset_input_buffer()
         self.dist_mm, self.dist_t, self.emerg = None, 0.0, False   # [추가] 아두이노가 보낸 거리
@@ -271,14 +300,18 @@ class MotorLink:
         return self.dist_mm / 10
 
     def send(self, text):
-        self.ser.write(text.encode())
-
-    def close(self, stop=True):
+        if not self.ser.is_open:                        # [추가] Ctrl + C로 끌 때 포트를 닫은 뒤에 오는 전송은 무시
+            return
         try:
-            if stop:
-                self.send("M,0,0\n")
-        except OSError as exc:
-            print(f"Motor stop write failed: {exc}", flush=True)
+            self.ser.write(text.encode())
+        except Exception as e:                          # USB가 빠지는 등: 한 번만 알리고 계속
+            if not getattr(self, "_warned", False):
+                print("아두이노로 보내기 실패:", e)
+                self._warned = True
+
+    def close(self):
+        try:
+            self.send("M,0,0\n")
         finally:
             self.ser.close()
 
@@ -305,6 +338,14 @@ def draw(frame, y0, mask, look, x, steer, moving, note):
     right = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR) if mask is not None else np.zeros((1, w, 3), np.uint8)
     right = cv2.copyMakeBorder(right, h - right.shape[0], 0, 0, 0, cv2.BORDER_CONSTANT, value=(40, 40, 40))
     return cv2.hconcat([view, right])
+
+
+def draw_center(view, y0, center, cam_w):
+    """[추가] 카메라 중심 보정선 (노랑): 선이 여기 있으면 오차 0 = 똑바로"""
+    if abs(center) > 1e-3:
+        cx = int(cam_w / 2 * (1 + center))
+        cv2.line(view, (cx, y0), (cx, view.shape[0] - 1), (0, 255, 255), 1)
+    return view
 
 
 ZONE_STYLE = {                                          # [추가] 화면 경고: (글자, 색 BGR)
@@ -358,23 +399,48 @@ def main():
     link = MotorLink()
     link.send(f"TH,{CAUTION_CM * 10},{DANGER_CM * 10},{EMERG_CM * 10}\n")   # [추가] 경고음 구간을 파이 설정과 맞춤
     S = dict(SETTINGS)
-    S["trim"] = load_trim()                                  # [추가]
-    st = {"auto": False, "motor_fault": False, "rec": False, "beat": 0.0, "view": None, "info": {}, "frames": 0, "test_until": 0.0}
+    S["trim"], S["center"], S["turn"] = load_trim(), load_center(), load_turn()   # [추가]
+    st = {"auto": False, "rec": False, "beat": 0.0, "view": None, "info": {}, "frames": 0, "test_until": 0.0}
     lock = threading.Lock()
 
     def loop():
+        """[추가] 주행 반복이 오류로 죽으면 (예전엔 화면 · 바퀴가 그대로 멈춤) 오류를 터미널에 보이고 다시 시작"""
+        import traceback
+        while not st.get("stop"):
+            try:
+                loop_body()
+                return
+            except Exception:
+                traceback.print_exc()
+                print("주행 반복 오류 → 1초 뒤 다시 시작 (위 메시지를 확인)")
+                time.sleep(1)
+
+    def watchdog():
+        """[추가] 카메라가 사진을 안 주면 터미널에 알림 (웹 화면 글자에도 표시)"""
+        warned = False
+        while not st.get("stop"):
+            stall = time.time() - st.get("frame_t", time.time())
+            if stall > CAM_STALL and not warned:
+                print(f"[경고] 카메라가 {stall:.0f}초째 사진을 안 줌: 전원 부족 · 카메라 케이블 · 과열 확인 (vcgencmd get_throttled, dmesg)")
+                warned = True
+            elif stall <= CAM_STALL and warned:
+                print("[알림] 카메라 다시 동작")
+                warned = False
+            time.sleep(0.5)
+
+    def loop_body():
         prev_err, prev_t, lost, last_save = 0.0, time.time(), 0, 0.0
         last_steer = None                                    # 마지막으로 선을 보고 계산한 조향
         zone, armed = "SAFE", None                           # [추가] 충돌 방지 구간, 경고음 켜짐 상태
         while True:
             frame = cam.capture_array("main")
+            st["frame_t"] = time.time()                  # [추가] 카메라 마지막 사진 시각 (멈춤 감시)
             now = time.time()
             with lock:
                 s = dict(S)
                 if now - st["beat"] > 0.5:
                     st["auto"] = False                       # 웹 화면 신호가 끊김 → 정지
                 auto, rec = st["auto"], st["rec"]
-                motor_fault = st["motor_fault"]
                 testing = now < st["test_until"]                 # [추가] 직진 시험 중
             mask = x = err = steer = None
             note = ""
@@ -382,7 +448,7 @@ def main():
                 mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
                 x = find_line_x(mask, s["look"])
                 if x is not None:
-                    err = line_error(x, frame.shape[1])
+                    err = line_error(x, frame.shape[1]) - s["center"]   # [추가] 카메라 중심 보정
                     dt = now - prev_t if lost == 0 else 0.0  # 놓쳤다가 다시 찾은 첫 프레임: D 생략 (dt 0 → 변화 0)
                     steer = pd_steer(err, prev_err, dt, s["kp"], s["kd"])
                     prev_err = err
@@ -400,32 +466,19 @@ def main():
             dist = link.distance_cm()
             zone = safety_zone(dist, zone, link.emerg)
             scale = safety_scale(dist, zone) if SAFETY else 1.0
+            if (auto or testing) != armed:                   # 출발했을 때만 경고음 (정지 중엔 조용히)
+                armed = auto or testing
+                link.send(f"ARM,{int(armed)}\n")
             moving = auto and steer is not None and scale > 0   # 계속 놓치거나 위험 구간이면 정지
             if testing and scale > 0:                        # [추가] 직진 시험: 선과 상관없이 조향 0 + trim
                 left, right = mix(s["speed"] * scale, trimmed(0.0, s["trim"]))
                 note = f"STRAIGHT TEST  trim {s['trim']:+.2f}"
             elif moving:
-                left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(steer)), trimmed(steer, s["trim"]))
+                left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(steer)), drive_steer(steer, s))
             else:
                 left = right = 0.0
             cmd = to_command(left, right)
-            if not motor_fault:
-                try:
-                    if (auto or testing) != armed:
-                        armed = auto or testing
-                        link.send(f"ARM,{int(armed)}\n")
-                    link.send(cmd)  # 매 프레임 전송 = 하트비트
-                except OSError as exc:
-                    print(f"Motor serial write failed: {exc}", flush=True)
-                    motor_fault = True
-                    with lock:
-                        st["motor_fault"] = True
-                        st["auto"] = False
-                        st["test_until"] = 0.0
-            if motor_fault:
-                moving = False
-                cmd = "-"
-                note = "MOTOR LINK ERROR - restart required"
+            link.send(cmd)                                   # 매 프레임 전송 = 하트비트
             clear = zone in ("SAFE", "NOSENSOR")             # [추가] 앞에 물체가 찍힌 장면은 학습 데이터에서 뺌
             if rec and moving and not holding and clear and now - last_save >= 1.0 / RECORD_FPS:   # 선을 본 장면만 저장
                 last_save = now
@@ -441,14 +494,16 @@ def main():
             note = note or (f"HOLD {lost} steer {steer:+.2f}" if holding else
                             "LOST" if x is None else f"x {x:.0f} err {err:+.2f} steer {steer:+.2f}")
             view = draw(frame, y0, mask, s["look"], x, steer, moving, note)
+            view = draw_center(view, y0, s["center"], frame.shape[1])   # [추가]
             view = draw_safety(view, zone, dist, frame.shape[1])        # [추가]
             with lock:
                 st["view"] = view
-                st["info"] = {"x": x, "err": err, "steer": steer, "cmd": cmd.strip(), "moving": moving, "motor_fault": motor_fault,
+                st["info"] = {"x": x, "err": err, "steer": steer, "cmd": cmd.strip(), "moving": moving,
                               "lost": lost, "frames": st["frames"], "note": note,
                               "zone": zone, "dist": dist, "scale": round(scale, 2)}   # [추가]
 
     threading.Thread(target=loop, daemon=True).start()
+    threading.Thread(target=watchdog, daemon=True).start()   # [추가]
 
     app = Flask(__name__)
 
@@ -465,6 +520,16 @@ def main():
     def index():
         return PAGE.replace("__S__", json.dumps(S))
 
+    @app.route("/frame")
+    def frame_jpg():
+        """[추가] 최신 화면 한 장. 브라우저가 한 장 받을 때마다 다음 장을 요청 → 쌓이는 지연 없음"""
+        with lock:
+            v = st["view"]
+        if v is None:
+            return Response(status=503)
+        ok, jpg = cv2.imencode(".jpg", v, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        return Response(jpg.tobytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
     @app.route("/stream")
     def video():
         return Response(stream(), mimetype="multipart/x-mixed-replace; boundary=frame")
@@ -473,28 +538,29 @@ def main():
     def api():
         d = request.get_json(silent=True) or {}
         with lock:
-            st["auto"], st["rec"], st["beat"] = bool(d.get("auto")) and not st["motor_fault"], bool(d.get("rec")), time.time()
+            st["auto"], st["rec"], st["beat"] = bool(d.get("auto")), bool(d.get("rec")), time.time()
             for k, v in (d.get("s") or {}).items():
                 if k in S:
-                    if k == "trim" and float(v) != S[k]:
-                        save_trim(v)                         # [추가] trim은 파일에 저장
+                    if k in ("trim", "center", "turn") and float(v) != S[k]:
+                        save_calib(k, v)                     # [추가] trim · center는 파일에 저장
                     S[k] = float(v)
-            if d.get("test") and not st["motor_fault"]:                                # [추가] 직진 시험 버튼
+            if d.get("test"):                                # [추가] 직진 시험 버튼
                 st["test_until"] = time.time() + STRAIGHT_TEST
-            return jsonify(st["info"])
+            info = dict(st["info"])
+            stall = time.time() - st.get("frame_t", time.time())
+            if stall > CAM_STALL:                            # [추가] 카메라 멈춤 표시
+                info["note"] = f"카메라 응답 없음 {stall:.0f}초째 (터미널 메시지 확인)"
+                info["cam_stall"] = round(stall, 1)
+            return jsonify(info)
 
     print(f"http://<Pi IP>:{PORT}  ·  저장 위치 {DATA_DIR}")
-    if hasattr(signal, "SIGUSR1"):
-        faulthandler.register(signal.SIGUSR1, all_threads=True)
-        print(f"Thread dump: kill -USR1 {os.getpid()}", flush=True)
-
     try:
+        import logging
+        logging.getLogger("werkzeug").setLevel(logging.ERROR)   # [추가] 요청마다 찍히는 로그 끄기 (경고 · 오류 메시지가 묻히지 않게)
         app.run(host="0.0.0.0", port=PORT, threaded=True)
     finally:
-        try:
-            link.close(stop=not st["motor_fault"])
-        finally:
-            cam.stop()
+        link.close()
+        cam.stop()
 
 
 PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -516,24 +582,28 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 </style></head><body>
 <h3>cv_lab: 왼쪽 = 카메라 (빨간 점 = 찾은 선), 오른쪽 = 이진화</h3>
 <div id="warn" class="NOSENSOR">초음파 대기 중<small>아두이노에서 거리 정보를 기다리는 중</small></div>
-<div id="cam"><img src="/stream"></div>
+<div id="cam"><img id="video" alt="카메라 화면"></div>
 <div><button id="go">출발 (Space)</button><button id="rec">녹화 (R)</button><button id="test" style="background:#8e24aa">직진 시험 2초 (T)</button></div>
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
-<p style="color:#999;font-size:13px">창을 닫거나 연결이 끊기면 0.5초 안에 정지 · 선을 잠깐 놓치면 하던 대로(HOLD), 6프레임 연속 놓치면 정지 · 30cm 안 감속, 15cm 안 정지, 8cm 안 아두이노 비상 정지<br>
-직진 보정: 차를 바닥에 놓고 '직진 시험' → 왼쪽으로 쏠리면 trim을 + 쪽, 오른쪽으로 쏠리면 − 쪽으로 (자동 저장, 다른 도구도 같은 값)</p>
+<p style="color:#999;font-size:13px">창을 닫거나 연결이 끊기면 0.5초 안에 정지 · 선을 잠깐 놓치면 하던 대로(HOLD), 6프레임 연속 놓치면 정지 · 20cm 안 감속, 9cm 안 정지, 8cm 안 아두이노 비상 정지<br>
+직진 보정: 차를 바닥에 놓고 '직진 시험' → 왼쪽으로 쏠리면 trim을 + 쪽, 오른쪽으로 쏠리면 − 쪽으로 (자동 저장, 다른 도구도 같은 값)<br>
+커브 세기(turn): 화살표만큼 안 꺾이면 올리기 (1.5 = 바퀴 속도 차이 1.5배, 라벨은 그대로) · 지그재그가 생기면 내리기<br>
+카메라 중심 보정: 차를 직선 선 한가운데 똑바로 두고 err가 0 근처가 되도록 center를 움직이기 (노란 선이 빨간 점에 오면 됨)</p>
 <script>
- const S = __S__, R = {thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], kp:[0,3,0.1], kd:[0,3,0.1], speed:[0.05,0.7,0.05], trim:[-0.3,0.3,0.01]};
+ const S = __S__, R = {thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], kp:[0,3,0.1], kd:[0,3,0.1], speed:[0.05,0.7,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1], center:[-0.5,0.5,0.01]};
  let auto=false, rec=false, test=false; const $=id=>document.getElementById(id);
  $('sliders').innerHTML = Object.keys(R).map(k=>`<div class="sl"><span>${k}</span><input id="${k}" type="range" min="${R[k][0]}" max="${R[k][1]}" step="${R[k][2]}" value="${S[k]}"><b id="${k}v">${S[k]}</b></div>`).join('');
  Object.keys(R).forEach(k=>$(k).oninput=()=>{S[k]=Number($(k).value); $(k+'v').textContent=S[k];});
  const render=()=>{$('go').textContent=auto?'정지 (Space)':'출발 (Space)'; $('go').classList.toggle('on',auto); $('rec').classList.toggle('on',rec); $('rec').textContent=rec?'녹화 중지 (R)':'녹화 (R)';};
  $('go').onclick=()=>{auto=!auto;render()}; $('rec').onclick=()=>{rec=!rec;render()}; $('test').onclick=()=>{test=true};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()} if(e.key==='r'||e.key==='R'){rec=!rec;render()} if(e.key==='t'||e.key==='T'){test=true}};
- setInterval(async()=>{try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,test,s:S})})).json(); test=false;
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,test,s:S})})).json(); test=false;
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장`;
-   if(r.motor_fault){auto=false;render()}
-   showWarn(r);}catch(e){showWarn(null);}},100);
+   showWarn(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+ // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
+ (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
+   v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();
  // [추가] 충돌 경고 표시 (경고음은 아두이노)
  const T={SAFE:['안전','앞에 장애물 없음'], CAUTION:['주의 · 감속','앞에 물체가 있어 속도를 줄이는 중'],
           DANGER:['위험 · 정지','너무 가까워 정지, 멀어지면 다시 출발'], EMERG:['비상 정지','아두이노가 바퀴를 멈춤'],

@@ -28,6 +28,7 @@ import numpy as np
 import common
 
 PORT = 8000
+CAM_STALL = 2.0            # [추가] 카메라가 이 시간(초) 넘게 사진을 안 주면 경고
 SETTINGS = {
     "speed": 0.3,          # 앞으로 갈 때 속도
     "steer_key": 0.5,      # ← → 를 눌렀을 때 조향 (Shift = 1.0)
@@ -91,9 +92,35 @@ def create_app(cam, link, settings=None):
     pilot = Pilot()
 
     def loop():
+        """[추가] 주행 반복이 오류로 죽으면 (예전엔 화면 · 바퀴가 그대로 멈춤) 오류를 터미널에 보이고 다시 시작"""
+        import traceback
+        while not st.get("stop"):
+            try:
+                loop_body()
+                return
+            except Exception:
+                traceback.print_exc()
+                print("주행 반복 오류 → 1초 뒤 다시 시작 (위 메시지를 확인)")
+                time.sleep(1)
+
+    def watchdog():
+        """[추가] 카메라가 사진을 안 주면 터미널에 알림 (웹 화면 글자에도 표시)"""
+        warned = False
+        while not st.get("stop"):
+            stall = time.time() - st.get("frame_t", time.time())
+            if stall > CAM_STALL and not warned:
+                print(f"[경고] 카메라가 {stall:.0f}초째 사진을 안 줌: 전원 부족 · 카메라 케이블 · 과열 확인 (vcgencmd get_throttled, dmesg)")
+                warned = True
+            elif stall <= CAM_STALL and warned:
+                print("[알림] 카메라 다시 동작")
+                warned = False
+            time.sleep(0.5)
+
+    def loop_body():
         last_save = 0.0
         while not st["stop"]:
             frame = cam.read()
+            st["frame_t"] = time.time()                  # [추가] 카메라 마지막 사진 시각 (멈춤 감시)
             now = time.time()
             with lock:
                 s = dict(S)
@@ -123,10 +150,21 @@ def create_app(cam, link, settings=None):
 
     app = Flask(__name__)
     app.config["state"], app.config["lock"], app.config["loop"] = st, lock, loop
+    app.config["watchdog"] = watchdog                       # [추가]
 
     @app.route("/")
     def index():
         return PAGE.replace("__S__", json.dumps(S))
+
+    @app.route("/frame")
+    def frame_jpg():
+        """[추가] 최신 화면 한 장. 브라우저가 한 장 받을 때마다 다음 장을 요청 → 쌓이는 지연 없음"""
+        with lock:
+            v = st["view"]
+        if v is None:
+            return Response(status=503)
+        ok, jpg = cv2.imencode(".jpg", v, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        return Response(jpg.tobytes(), mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.route("/stream")
     def video():
@@ -143,10 +181,15 @@ def create_app(cam, link, settings=None):
             st["rec"], st["beat"] = bool(d.get("rec")), time.time()
             for k, v in (d.get("s") or {}).items():
                 if k in S:
-                    if k == "trim" and float(v) != S[k]:
-                        common.save_trim(v)                         # [추가] trim은 파일에 저장
+                    if k in ("trim", "center") and float(v) != S[k]:
+                        common.save_calib(k, v)                     # [추가] trim · center는 파일에 저장
                     S[k] = float(v)
-            return jsonify(st["info"])
+            info = dict(st["info"])
+            stall = time.time() - st.get("frame_t", time.time())
+            if stall > CAM_STALL:                            # [추가] 카메라 멈춤 표시
+                info["note"] = f"카메라 응답 없음 {stall:.0f}초째 (터미널 메시지 확인)"
+                info["cam_stall"] = round(stall, 1)
+            return jsonify(info)
 
     return app
 
@@ -155,8 +198,11 @@ def main():
     cam, link = common.open_camera(), common.open_motor()
     app = create_app(cam, link)
     threading.Thread(target=app.config["loop"], daemon=True).start()
+    threading.Thread(target=app.config["watchdog"], daemon=True).start()   # [추가] 카메라 멈춤 감시
     print(f"http://<Pi IP>:{PORT}  ·  저장 위치 {common.DATA_ROOT}/<날짜_시간>_manual")
     try:
+        import logging
+        logging.getLogger("werkzeug").setLevel(logging.ERROR)   # [추가] 요청마다 찍히는 로그 끄기 (경고 · 오류 메시지가 묻히지 않게)
         app.run(host="0.0.0.0", port=PORT, threaded=True)
     finally:
         link.close()
@@ -178,7 +224,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  .help{color:#999;font-size:13px;max-width:640px;line-height:1.5}
 </style></head><body>
 <h3>collect_manual · 직접 운전하며 모으기</h3>
-<img src="/stream">
+<img id="video" alt="카메라 화면">
 <div><button id="rec">녹화 (Space)</button></div>
 <div class="pad">
  <span></span><button data-k="up">▲</button><span></span>
@@ -204,8 +250,11 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  document.querySelectorAll('.pad button').forEach(b=>{
    const on=e=>{e.preventDefault(); touch.add(b.dataset.k); render()}, off=e=>{e.preventDefault(); touch.delete(b.dataset.k); render()};
    b.addEventListener('pointerdown',on); b.addEventListener('pointerup',off); b.addEventListener('pointerleave',off); b.addEventListener('pointercancel',off);});
- setInterval(async()=>{try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys:pressed(),rec,s:S})})).json();
-   $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장 ${r.folder?'→ '+r.folder.split('/').slice(-1)[0]:''}`;}catch(e){}},100);
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys:pressed(),rec,s:S})})).json();
+   $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장 ${r.folder?'→ '+r.folder.split('/').slice(-1)[0]:''}`;}catch(e){} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+ // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
+ (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
+   v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();
  render();
 </script></body></html>"""
 
