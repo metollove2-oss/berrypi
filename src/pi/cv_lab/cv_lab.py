@@ -97,6 +97,30 @@ def load_recovery():
         print("탈선 복귀 사용 안 함 (recovery.py 없음):", e)
         return None
 
+
+# [추가] 갈림길 선택 (src/pi fork.py): 웹에서 왼쪽 / 오른쪽을 골라 두면 갈림길에서 그쪽 선을 따라감
+def load_fork():
+    try:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import fork
+        return fork
+    except Exception as e:
+        print("갈림길 선택 사용 안 함 (fork.py 없음):", e)
+        return None
+
+
+# [추가] 격자 경로 (src/pi grid_nav.py): 세로선 3 × 가로선 4 격자에서 출발 → 도착 최단 시간 경로로 주행
+def load_grid_nav():
+    try:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import grid_nav
+        return grid_nav
+    except Exception as e:
+        print("격자 경로 사용 안 함 (grid_nav.py 없음):", e)
+        return None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data", time.strftime("%Y%m%d_%H%M%S") + "_lab")
 
@@ -430,6 +454,11 @@ def main():
     rmod = load_recovery()                                   # [추가] 탈선 복귀
     BP = rmod.load_params() if rmod else {}                  #   후진 매개변수 (웹 '탈선 복귀' 칸, recovery.json)
     recov = rmod.Recovery() if rmod else None
+    fmod = load_fork()                                       # [추가] 갈림길 선택
+    FP = fmod.load_params() if fmod else {}                  #   갈림길 매개변수 (웹 '갈림길' 칸, fork.json)
+    chooser = fmod.ForkChooser() if fmod else None
+    gmod = load_grid_nav()                                   # [추가] 격자 경로
+    nav = gmod.GridNav() if gmod else None
     link.send(f"TH,{CAUTION_CM * 10},{DANGER_CM * 10},{EMERG_CM * 10}\n")   # [추가] 경고음 구간을 파이 설정과 맞춤
     S = dict(SETTINGS)
     S["trim"], S["center"], S["turn"] = load_trim(), load_center(), load_turn()   # [추가]
@@ -463,6 +492,7 @@ def main():
 
     def loop_body():
         prev_err, prev_t, lost, last_save = 0.0, time.time(), 0, 0.0
+        last_x = None                                        # [추가] 갈림길 '자동'용: 따라가던 선 위치
         last_steer = None                                    # 마지막으로 선을 보고 계산한 조향
         zone, armed = "SAFE", None                           # [추가] 충돌 방지 구간, 경고음 켜짐 상태
         while True:
@@ -480,7 +510,13 @@ def main():
             try:
                 mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
                 x = find_line_x(mask, s["look"])
+                if chooser and not (nav and nav.mode != "idle"):   # [추가] 갈림길 (격자 경로 중에는 끔)
+                    segs = fmod.find_segments(mask, s["look"], FP["fork_gap"], FP["fork_min_w"])
+                    fx = chooser.pick(segs, frame.shape[1], last_x, now, FP)
+                    if fx is not None:
+                        x = fx
                 if x is not None:
+                    last_x = x
                     err = line_error(x, frame.shape[1]) - s["center"]   # [추가] 카메라 중심 보정
                     dt = now - prev_t if lost == 0 else 0.0  # 놓쳤다가 다시 찾은 첫 프레임: D 생략 (dt 0 → 변화 0)
                     steer = pd_steer(err, prev_err, dt, s["kp"], s["kd"])
@@ -505,7 +541,20 @@ def main():
                 armed = auto or testing
                 link.send(f"ARM,{int(armed)}\n")
             moving = auto and steer is not None and scale > 0   # 계속 놓치거나 위험 구간이면 정지
-            if testing and scale > 0:                        # [추가] 직진 시험: 선과 상관없이 조향 0 + trim
+            # [추가] 격자 경로: 교차로에서 직진 유지 · 진입 · 제자리 회전 · 도착 정지 (None이면 원래 주행)
+            if nav:
+                nav.see_markers(frame[y0:])                  # [추가] 색 마커: 핑크 = 출발, 하늘색 = 도착
+            nav_out = nav.step(mask, frame.shape[1], x, steer, now, auto, s["speed"], s["look"]) if nav else None
+            if nav_out is not None:
+                rmode = "none"                               # 회전 중 선이 안 보이는 건 정상 → 탈선 복귀 끔
+                moving = False                               # 교차로 장면은 녹화하지 않음
+                note = nav_out.get("note", "")
+            if nav_out is not None and "left" in nav_out:    # 회전 · 정지
+                left, right = nav_out["left"], nav_out["right"]
+            elif nav_out is not None:                        # 하던 조향 유지하며 앞으로
+                hs = nav_out.get("steer", last_steer) or 0.0  # 가로선이 보이기 전의 조향
+                left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(hs)), drive_steer(hs, s)) if auto else (0.0, 0.0)
+            elif testing and scale > 0:                        # [추가] 직진 시험: 선과 상관없이 조향 0 + trim
                 left, right = mix(s["speed"] * scale, trimmed(0.0, s["trim"]))
                 note = f"STRAIGHT TEST  trim {s['trim']:+.2f}"
             elif auto and rmode == "back":                   # [추가] 탈선 복귀: 정해진 각도로 후진
@@ -537,13 +586,19 @@ def main():
                             "LOST" if x is None else f"x {x:.0f} err {err:+.2f} steer {steer:+.2f}")
             view = draw(frame, y0, mask, s["look"], x, steer, moving, note)
             view = draw_center(view, y0, s["center"], frame.shape[1])   # [추가]
+            if chooser and mask is not None:
+                view = fmod.draw_fork(view, y0, mask.shape[0], s["look"], chooser)   # [추가] 갈림길 표시
+            if nav:
+                view = gmod.draw_grid_status(view, nav, y0)  # [추가] 격자 경로 상태 · 색 마커 상자
             view = draw_safety(view, zone, dist, frame.shape[1])        # [추가]
             with lock:
                 st["view"] = view
                 st["info"] = {"x": x, "err": err, "steer": steer, "cmd": cmd.strip(), "moving": moving,
                               "lost": lost, "frames": st["frames"], "note": note,
                               "zone": zone, "dist": dist, "scale": round(scale, 2),   # [추가]
-                              "back": rmode, "tries": recov.tries if recov else 0}       # [추가] 탈선 복귀
+                              "back": rmode, "tries": recov.tries if recov else 0,       # [추가] 탈선 복귀
+                              **(chooser.status() if chooser else {}),                    # [추가] 갈림길
+                              **(nav.status() if nav else {})}                            # [추가] 격자 경로
 
     threading.Thread(target=loop, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()   # [추가]
@@ -561,7 +616,9 @@ def main():
 
     @app.route("/")
     def index():
-        return PAGE.replace("__S__", json.dumps(S)).replace("<!--RECOVERY-->", rmod.panel_html(BP) if rmod else "")
+        return PAGE.replace("__S__", json.dumps(S)).replace("<!--RECOVERY-->", rmod.panel_html(BP) if rmod else "") \
+            .replace("<!--FORK-->", fmod.panel_html(FP) if fmod else "") \
+            .replace("<!--GRID-->", gmod.panel_html(nav) if gmod else "")
 
     @app.route("/frame")
     def frame_jpg():
@@ -582,6 +639,14 @@ def main():
         d = request.get_json(silent=True) or {}
         if rmod:
             rmod.apply_web(BP, d.get("b"))                   # [추가] 탈선 복귀 매개변수 (따로 받음)
+        if fmod:
+            fmod.apply_web(FP, d.get("f"))                   # [추가] 갈림길 매개변수 (따로 받음)
+            if d.get("fc"):
+                chooser.set_choice(d["fc"])                  #   방향 버튼을 누른 순간
+        if nav and d.get("g"):
+            nav.set_params(d["g"].get("params"))             # [추가] 격자 경로 매개변수
+            for c in d["g"].get("cmds") or []:
+                nav.command(c)                               #   출발 · 도착 · 선 · 경로 계산 · 주행 · 중지
         with lock:
             st["auto"], st["rec"], st["beat"] = bool(d.get("auto")), bool(d.get("rec")), time.time()
             for k, v in (d.get("s") or {}).items():
@@ -596,7 +661,9 @@ def main():
             if stall > CAM_STALL:                            # [추가] 카메라 멈춤 표시
                 info["note"] = f"카메라 응답 없음 {stall:.0f}초째 (터미널 메시지 확인)"
                 info["cam_stall"] = round(stall, 1)
-            return jsonify(info)
+        if nav:
+            info["grid"] = nav.view()                        # [추가] 격자 그림용 (조작 직후 상태를 바로 보냄)
+        return jsonify(info)
 
     print(f"http://<Pi IP>:{PORT}  ·  저장 위치 {DATA_DIR}")
     try:
@@ -637,6 +704,8 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 직진 보정: 차를 바닥에 놓고 '직진 시험' → 왼쪽으로 쏠리면 trim을 + 쪽, 오른쪽으로 쏠리면 − 쪽으로 (자동 저장, 다른 도구도 같은 값)<br>
 커브 세기(turn): 화살표만큼 안 꺾이면 올리기 (1.5 = 바퀴 속도 차이 1.5배, 라벨은 그대로) · 지그재그가 생기면 내리기<br>
 카메라 중심 보정: 차를 직선 선 한가운데 똑바로 두고 err가 0 근처가 되도록 center를 움직이기 (노란 선이 빨간 점에 오면 됨)</p>
+<!--GRID-->
+<!--FORK-->
 <!--RECOVERY-->
 <script>
  const S = __S__, R = {thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], kp:[0,3,0.1], kd:[0,3,0.1], speed:[0.05,0.7,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1], center:[-0.5,0.5,0.01]};
@@ -646,9 +715,9 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  const render=()=>{$('go').textContent=auto?'정지 (Space)':'출발 (Space)'; $('go').classList.toggle('on',auto); $('rec').classList.toggle('on',rec); $('rec').textContent=rec?'녹화 중지 (R)':'녹화 (R)';};
  $('go').onclick=()=>{auto=!auto;render()}; $('rec').onclick=()=>{rec=!rec;render()}; $('test').onclick=()=>{test=true};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()} if(e.key==='r'||e.key==='R'){rec=!rec;render()} if(e.key==='t'||e.key==='T'){test=true}};
- (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,test,s:S,b:(typeof B!=='undefined'?B:{})})})).json(); test=false;
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,rec,test,s:S,b:(typeof B!=='undefined'?B:{}),f:(typeof F!=='undefined'?F:{}),fc:(window.takeFC?takeFC():null),g:(window.takeGrid?takeGrid():null)})})).json(); test=false;
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}  ·  저장 ${r.frames||0}장`;
-   showWarn(r); window.showBack&&showBack(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+   showWarn(r); window.showBack&&showBack(r); window.showFork&&showFork(r); window.showGrid&&showGrid(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
  // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
  (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
    v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();
