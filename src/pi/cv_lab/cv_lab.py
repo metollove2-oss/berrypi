@@ -98,7 +98,7 @@ def load_recovery():
         return None
 
 
-# [추가] 색 정지 (src/pi color_stop.py): 핑크 보면 정지, 노란색 보면 5초 멈췄다가 출발
+# [추가] 색 정지 (src/pi color_stop.py): 핑크 0.5초 보이면 정지, 하늘색 보면 5초 멈췄다가 출발
 def load_color():
     try:
         import sys
@@ -520,7 +520,7 @@ def main():
                 armed = auto or testing
                 link.send(f"ARM,{int(armed)}\n")
             moving = auto and steer is not None and scale > 0   # 계속 놓치거나 위험 구간이면 정지
-            if cst and cst.update(frame, auto, now, CP) and moving:   # [추가] 색 정지: 핑크 = 정지, 노란색 = 대기
+            if cst and cst.update(frame, auto, now, CP) and moving:   # [추가] 색 정지: 핑크 = 정지, 하늘색 = 대기
                 moving = False
                 note = cst.note()
             if testing and scale > 0:                        # [추가] 직진 시험: 선과 상관없이 조향 0 + trim
