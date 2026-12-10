@@ -28,9 +28,9 @@ DEFAULTS = {
     "hold": 1.0,          # 갈래로 꺾기 시작한 뒤, 갈래가 따로 안 보이게 된 다음에도 더 피하는 시간(초)
     "center_right": 1.0,  # 핑크가 선 바로 앞(가운데)에 있으면: 1 = 오른쪽으로, 0 = 왼쪽으로
     "h_lo": 140, "h_hi": 175,   # 핑크 색상 범위 (OpenCV HSV 0~179)
-    "s_min": 70, "v_min": 110,  # 채도 · 밝기 최소 (흰 바닥 · 그림자 무시)
+    "s_min": 60, "v_min": 90,   # 채도 · 밝기 최소 (흰 바닥 · 그림자 무시)
     "area": 0.004,        # 핑크로 볼 최소 크기 (잘라낸 화면 넓이 비율)
-    "near": 0.35,         # 가까운 핑크만: 핑크 아래끝이 잘라낸 화면 위에서 이 비율보다 아래일 때만 (멀리 있는 다음 갈림길 핑크 무시)
+    "near": 0.2,          # 가까운 핑크만: 핑크 아래끝이 잘라낸 화면 위에서 이 비율보다 아래일 때만 (멀리 있는 다음 갈림길 핑크 무시)
     "kp": 1.5,            # dl_lab에서 피하는 동안 조향 세기 (조향 = kp × 오차)
 }
 RANGES = {"on": (0, 1), "wait": (1.0, 10.0), "hold": (0.2, 5.0), "center_right": (0, 1), "h_lo": (0, 179), "h_hi": (0, 179),
@@ -92,10 +92,11 @@ def detect_pink(bgr, p):
         return None
     i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     area = stats[i, cv2.CC_STAT_AREA] / float(m.shape[0] * m.shape[1])
-    if area < p["area"] or (stats[i, 1] + stats[i, 3]) < p.get("near", 0) * m.shape[0]:
+    if area < p["area"]:
         return None
     x, y, w, h = (int(v) for v in stats[i, :4])
-    return {"cx": float(cents[i][0]), "cy": float(cents[i][1]), "box": (x, y, w, h), "area": round(float(area), 4)}
+    return {"cx": float(cents[i][0]), "cy": float(cents[i][1]), "box": (x, y, w, h), "area": round(float(area), 4),
+            "near": (y + h) >= p.get("near", 0) * m.shape[0]}   # False = 멀리 있음 (화면에 회색 상자, 판단에 안 씀)
 
 
 def blind(mask, side, ref_x, through=False):
@@ -135,9 +136,10 @@ class PinkAvoid:
             return None
         self.now, self.width = now, width
         self.pink = detect_pink(bgr_roi, p)
-        self.hits = self.hits + 1 if self.pink else 0
+        near = bool(self.pink and self.pink["near"])
+        self.hits = self.hits + 1 if near else max(0, self.hits - 1)   # 한 프레임 놓쳐도 바로 0이 되지 않게
         if self.side:                                     # 이미 피하는 중: 방향은 그대로 기억 (화면에서 핑크가 사라져도)
-            if self.pink:
+            if near:
                 self.seen_t = now
             if self.turning and now - self.branch_t > p["hold"]:
                 self.side = None                          # 갈래로 꺾었고 다 지남
@@ -146,7 +148,7 @@ class PinkAvoid:
             if self.side is None:
                 self.turning = False
             return self.side
-        if self.hits >= 2:                                # 2프레임 연속 보이면 인정 → 방향 정하고 기억
+        if self.hits >= 2 and near:                       # 가까이 2번 보이면 인정 → 방향 정하고 기억
             ref = trunk_x(mask)
             ref = ref if ref is not None else (line_x if line_x is not None else width / 2)
             dx = self.pink["cx"] - ref
@@ -157,6 +159,7 @@ class PinkAvoid:
                 self.side = "left" if dx < 0 else "right"
                 self.center = False
             self.seen_t, self.turning = now, False
+            print(f"[핑크 회피] {self.note()}  (핑크 x {self.pink['cx']:.0f}, 선 x {ref:.0f})")
         return self.side
 
     def blind(self, mask, line_x):
@@ -183,7 +186,8 @@ class PinkAvoid:
         return f"{'TURN' if self.turning else 'WAIT'} PINK {where} -> GO {'RIGHT' if self.side == 'left' else 'LEFT'}"
 
     def status(self):
-        return {"pk_seen": self.pink is not None, "pk_side": self.side, "pk_center": self.center, "pk_turn": self.turning}
+        return {"pk_seen": self.pink is not None, "pk_near": bool(self.pink and self.pink["near"]),
+                "pk_area": self.pink["area"] if self.pink else 0, "pk_side": self.side, "pk_center": self.center, "pk_turn": self.turning}
 
 
 def draw_avoid(view, av, y0):
@@ -191,7 +195,8 @@ def draw_avoid(view, av, y0):
     import cv2
     if av.pink:
         x, y, w, h = av.pink["box"]
-        cv2.rectangle(view, (x, y0 + y), (x + w, y0 + y + h), (180, 80, 255), 2)
+        color = (180, 80, 255) if av.pink["near"] else (150, 150, 150)   # 회색 = 멀어서 아직 무시
+        cv2.rectangle(view, (x, y0 + y), (x + w, y0 + y + h), color, 2)
     if av.side:
         cam_w = view.shape[1] // 2
         text = "AVOID PINK >> RIGHT" if av.side == "left" else "LEFT << AVOID PINK"
@@ -236,7 +241,8 @@ PANEL = r"""
    window.showAvoid = r=>{
      if(!r) return;
      const el=g('avinfo'), T={left:'핑크가 왼쪽 → 오른쪽 갈래로', right:'핑크가 오른쪽 → 왼쪽 갈래로'};
-     el.textContent = (r.pk_side ? (r.pk_center ? '직진 길에 핑크 → ' + (r.pk_side=='left'?'오른쪽':'왼쪽') + '으로' : T[r.pk_side]) : (AV.on>=0.5 ? '대기' : '꺼짐')) + (r.pk_seen ? '  · 핑크 보임' : '');
+     el.textContent = (r.pk_side ? (r.pk_center ? '직진 길에 핑크 → ' + (r.pk_side=='left'?'오른쪽':'왼쪽') + '으로' : T[r.pk_side]) : (AV.on>=0.5 ? '대기' : '꺼짐'))
+       + (r.pk_seen ? (r.pk_near ? '  · 핑크 보임' : '  · 핑크 멀어서 무시') + ' (크기 ' + r.pk_area + ')' : '');
      if(r.pk_side) el.textContent = (r.pk_turn ? '[꺾는 중] ' : '[갈림길 기다리는 중] ') + el.textContent;
      el.className = r.pk_side ? 'on' : '';
    };
