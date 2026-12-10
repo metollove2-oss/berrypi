@@ -88,15 +88,15 @@ def load_recovery():
         return None
 
 
-# [추가] 갈림길 선택 (src/pi fork.py): 웹에서 왼쪽 / 오른쪽을 골라 두면 갈림길에서 그쪽 선을 따라감
-def load_fork():
+# [추가] 핑크 회피 (src/pi avoid.py): 갈림길에서 핑크 마커가 있는 갈래는 피하고 반대쪽으로
+def load_avoid():
     try:
         import sys
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        import fork
-        return fork
+        import avoid
+        return avoid
     except Exception as e:
-        print("갈림길 선택 사용 안 함 (fork.py 없음):", e)
+        print("핑크 회피 사용 안 함 (avoid.py 없음):", e)
         return None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -349,8 +349,7 @@ class MotorLink:
 # ---------------------------------------------------------------------
 # [제공] 화면 그리기: 왼쪽 = 카메라 + 모델이 고른 단계 확률 막대, 오른쪽 = 선 확인용 mask
 # ---------------------------------------------------------------------
-MODE_COLOR = {"model": (0, 200, 0), "hold": (0, 200, 255), "stop": (0, 0, 255), "-": (160, 160, 160),
-              "fork": (255, 0, 255)}                     # [추가] 갈림길에서 고른 쪽 선을 따라가는 중
+MODE_COLOR = {"model": (0, 200, 0), "hold": (0, 200, 255), "stop": (0, 0, 255), "-": (160, 160, 160)}
 
 
 def draw(frame, y0, mask, look, line_x, probs, names, steer, mode, moving, note):
@@ -438,9 +437,9 @@ def main():
     rmod = load_recovery()                                   # [추가] 탈선 복귀
     BP = rmod.load_params() if rmod else {}                  #   후진 매개변수 (웹 '탈선 복귀' 칸, recovery.json)
     recov = rmod.Recovery() if rmod else None
-    fmod = load_fork()                                       # [추가] 갈림길 선택
-    FP = fmod.load_params() if fmod else {}                  #   갈림길 매개변수 (웹 '갈림길' 칸, fork.json)
-    chooser = fmod.ForkChooser() if fmod else None
+    amod = load_avoid()                                      # [추가] 핑크 회피
+    AP = amod.load_params() if amod else {}                  #   웹 '핑크 회피' 칸, avoid.json
+    pav = amod.PinkAvoid() if amod else None
     link.send(f"TH,{CAUTION_CM * 10},{DANGER_CM * 10},{EMERG_CM * 10}\n")   # [추가] 경고음 구간을 파이 설정과 맞춤
     S = dict(SETTINGS)
     S["trim"], S["turn"] = load_trim(), load_turn()          # [추가]
@@ -474,7 +473,6 @@ def main():
 
     def loop_body():
         lost, last_steer = 0, None
-        last_x = None                                        # [추가] 갈림길 '자동'용: 따라가던 선 위치
         zone, armed = "SAFE", None                           # [추가] 충돌 방지 구간, 경고음 켜짐 상태
         while True:
             frame = cam.capture_array("main")
@@ -487,6 +485,11 @@ def main():
                 auto = st["auto"]
             mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
             line_x = find_line_x(mask, s["look"])
+            avoiding = False
+            if pav and pav.update(frame[y0:], line_x, frame.shape[1], now, AP, mask) and line_x is not None:   # [추가] 핑크 회피
+                mask = pav.blind(mask, line_x)    #   핑크 쪽 갈래를 가리고 선을 다시 찾음
+                line_x = find_line_x(mask, s["look"]) or line_x
+                avoiding = True
             probs = steer = None
             mode, note = "-", ""
             t0 = time.time()
@@ -498,23 +501,17 @@ def main():
                 note = f"{mode.upper()}  {names[idx]} {p:.0%} -> steer {model_steer:+.2f}  ({ms:.0f}ms)"
                 if mode != "model":
                     note = f"{mode.upper()} {lost}  " + ("steer {:+.2f}".format(steer) if steer is not None else "line lost")
+                if avoiding:                                 # [추가] 모델은 핑크를 모름 → 가린 화면의 선으로 조향
+                    err = (line_x - frame.shape[1] / 2) / (frame.shape[1] / 2)
+                    steer = max(-1.0, min(1.0, AP["kp"] * err))
+                    mode, lost, last_steer = "avoid", 0, steer
+                    note = pav.note() + f"  steer {steer:+.2f}"
             except NotImplementedError as e:
                 note = f"{e} 아직"
             except cv2.error as e:
                 note = "모델 입력 오류: P1의 모양 (1, 3, 66, 200) float32 확인"
                 print(e)
-            # [추가] 갈림길: 두 갈래 이상 + 왼쪽/오른쪽 선택이면 모델 대신 고른 선 위치로 조향 (모델은 방향을 모름)
-            if chooser:
-                segs = fmod.find_segments(mask, s["look"], FP["fork_gap"], FP["fork_min_w"])
-                fx = chooser.pick(segs, frame.shape[1], last_x, now, FP)
-                if fx is not None and chooser.choice != "none":
-                    w2 = frame.shape[1] / 2
-                    steer = max(-1.0, min(1.0, FP["fork_kp"] * (fx - w2) / w2))
-                    line_x, mode, lost, last_steer = fx, "fork", 0, steer
-                    note = f"FORK {chooser.choice.upper()}  x {fx:.0f} -> steer {steer:+.2f}"
-                if line_x is not None:
-                    last_x = line_x
-            seen = mode in ("model", "fork")                 # [추가] 탈선 복귀: 선을 보고 정한 조향인가
+            seen = mode in ("model", "avoid")                         # [추가] 탈선 복귀: 모델이 선을 보고 정한 조향인가
             rmode = recov.update(seen, steer if seen else None, mode == "stop", auto, now, BP) if recov else "none"
             # [추가] 충돌 방지: 거리 → 구간 → 속도 비율
             dist = link.distance_cm()
@@ -539,15 +536,15 @@ def main():
                 lcd.update(left, right, zone, dist)          # [추가] 속도계 LCD
             view = draw(frame, y0, mask, s["look"], line_x, probs, names, steer, mode, moving, note)
             view = draw_safety(view, zone, dist, frame.shape[1])        # [추가]
-            if chooser:
-                view = fmod.draw_fork(view, y0, mask.shape[0], s["look"], chooser)   # [추가] 갈림길 표시
+            if pav:
+                view = amod.draw_avoid(view, pav, y0)                    # [추가] 핑크 상자 + 피하는 방향
             with lock:
                 st["view"] = view
                 st["info"] = {"note": note, "cmd": cmd.strip(), "mode": mode, "moving": moving,
                               "probs": None if probs is None else [round(float(v), 3) for v in probs],
                               "zone": zone, "dist": dist, "scale": round(scale, 2),   # [추가]
                               "back": rmode, "tries": recov.tries if recov else 0,       # [추가] 탈선 복귀
-                              **(chooser.status() if chooser else {})}                    # [추가] 갈림길
+                              **(pav.status() if pav else {})}                          # [추가] 핑크 회피
 
     threading.Thread(target=loop, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()   # [추가]
@@ -564,8 +561,8 @@ def main():
 
     @app.route("/")
     def index():
-        return PAGE.replace("__S__", json.dumps(S)).replace("<!--RECOVERY-->", rmod.panel_html(BP) if rmod else "") \
-            .replace("<!--FORK-->", fmod.panel_html(FP) if fmod else "")
+        return PAGE.replace("__S__", json.dumps(S)).replace("<!--RECOVERY-->", rmod.panel_html(BP) if rmod else "")\
+            .replace("<!--AVOID-->", amod.panel_html(AP) if amod else "")
 
     @app.route("/frame")
     def frame_jpg():
@@ -586,10 +583,8 @@ def main():
         d = request.get_json(silent=True) or {}
         if rmod:
             rmod.apply_web(BP, d.get("b"))                   # [추가] 탈선 복귀 매개변수 (따로 받음)
-        if fmod:
-            fmod.apply_web(FP, d.get("f"))                   # [추가] 갈림길 매개변수 (따로 받음)
-            if d.get("fc"):
-                chooser.set_choice(d["fc"])                  #   방향 버튼을 누른 순간
+        if amod:
+            amod.apply_web(AP, d.get("a"))                   # [추가] 핑크 회피 매개변수
         with lock:
             st["auto"], st["beat"] = bool(d.get("auto")), time.time()
             for k, v in (d.get("s") or {}).items():
@@ -640,8 +635,8 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
 <p style="color:#999;font-size:13px">MODEL = 모델로 주행 · HOLD = 선을 잠깐 놓쳐 하던 조향 · STOP = 선을 계속 놓쳐 정지 · 창을 닫으면 0.5초 안에 정지 · 20cm 안 감속, 15cm 안 정지, 8cm 안 아두이노 비상 정지</p>
-<!--FORK-->
 <!--RECOVERY-->
+<!--AVOID-->
 <script>
  const S = __S__, R = {speed:[0.05,0.7,0.05], thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1]};
  let auto=false; const $=id=>document.getElementById(id);
@@ -650,9 +645,9 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  const render=()=>{$('go').textContent=auto?'정지 (Space)':'출발 (Space)'; $('go').classList.toggle('on',auto);};
  $('go').onclick=()=>{auto=!auto;render()};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()}};
- (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,s:S,b:(typeof B!=='undefined'?B:{}),f:(typeof F!=='undefined'?F:{}),fc:(window.takeFC?takeFC():null)})})).json();
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,s:S,b:(typeof B!=='undefined'?B:{}),a:(typeof AV!=='undefined'?AV:{})})})).json();
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}`;
-   showWarn(r); window.showBack&&showBack(r); window.showFork&&showFork(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+   showWarn(r); window.showBack&&showBack(r); window.showAvoid&&showAvoid(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
  // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
  (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
    v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();

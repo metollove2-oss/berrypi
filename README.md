@@ -20,12 +20,10 @@ src/
     backup_ext/            # 기존 확장 코드와 검사 코드
     reference/             # 기존 참고용 Python 코드
     recovery.py            # 공통 탈선 복귀
-    fork.py                # 공통 갈림길 선택 (웹에서 왼쪽/오른쪽)
-    grid_nav.py            # 트랙 최단 시간 경로 주행 · 색 마커 (cv_lab)
+    avoid.py               # 공통 핑크 회피 (갈림길에서 핑크 쪽 갈래를 피함)
     speed_lcd.py           # 공통 LCD 출력
     check_recovery.py
-    check_fork.py
-    check_grid.py
+    check_avoid.py
     check_lcd.py
   rc-car/                  # 현재 주행·ONNX 학습과 독립적인 기존 프로젝트
     arduino/firmware/      # 기존 통합 프로젝트 펌웨어
@@ -51,14 +49,13 @@ src/
 | 데이터 정리 | `cd src/pi/data_tools && python3 dataset_tool.py` |
 | 모터 실습 | `cd src/pi/motor_lab && python3 motor_lab.py` |
 
-공통 보정값 `motor_trim.json`, 복귀 설정 `recovery.json`, 갈림길 설정 `fork.json`은 이제 `src/pi/`에 저장됩니다. 모델과 수집 데이터는 각 프로그램 폴더 안의 기존 상대 구조를 유지합니다. 다른 장치에 기존 데이터·가상환경·설정이 있다면 데이터와 모델은 대응하는 새 폴더로, 루트의 두 설정 파일은 `src/pi/`로 옮기고 가상환경은 새 경로에서 다시 생성하세요.
+공통 보정값 `motor_trim.json`과 복귀 설정 `recovery.json`은 이제 `src/pi/`에 저장됩니다. 모델과 수집 데이터는 각 프로그램 폴더 안의 기존 상대 구조를 유지합니다. 다른 장치에 기존 데이터·가상환경·설정이 있다면 데이터와 모델은 대응하는 새 폴더로, 루트의 두 설정 파일은 `src/pi/`로 옮기고 가상환경은 새 경로에서 다시 생성하세요.
 
 ## 상세 안내
 
 [문서 모음·공통 설치](docs/README.md)
 
 - [OpenCV 주행](docs/cv_lab.md)
-- [트랙 경로 주행 (최단 시간)](docs/grid.md)
 - [딥러닝 주행](docs/dl_lab.md)
 - [데이터 수집 및 정리](docs/data_tools.md)
 - [모터 실습](docs/arduino.md)
