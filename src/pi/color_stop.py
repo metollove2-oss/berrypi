@@ -1,7 +1,7 @@
 """color_stop.py - 색 표지 정지 (cv_lab.py · dl_lab.py가 불러 씀, src/pi에 둠)
 
   핑크 표지를 보면 → 정지 (도착). 웹에서 '정지'를 눌렀다가 다시 '출발'하면 다시 감 (출발 직후 잠깐은 핑크 무시)
-  핑크는 '핑크 인정 시간'(처음 0.5초) 동안 계속 보여야 멈춤 (잠깐 스친 핑크빛에는 안 멈춤)
+  핑크는 '핑크 인정 시간'(처음 0.1초) 동안 계속 보여야 멈춤 (잠깐 스친 핑크빛에는 안 멈춤)
   하늘색 표지를 보면 → 5초 멈췄다가 다시 출발 (출발 뒤 잠깐은 같은 하늘색 표지를 무시해서 지나감)
 
   선 따라가기는 그대로. 정지 판단만 더함 (바퀴 0 명령)
@@ -17,7 +17,7 @@ PARAM_FILE = os.path.join(ROOT, "colorstop.json")
 DEFAULTS = {
     "on": 1.0,              # 사용
     "wait": 5.0,            # 하늘색을 보면 멈추는 시간(초)
-    "pk_time": 0.5,         # 핑크가 이 시간(초) 동안 계속 보여야 정지
+    "pk_time": 0.1,         # 핑크가 이 시간(초) 동안 계속 보여야 정지
     "pass": 3.0,            # 다시 출발한 뒤 이 시간(초) 동안은 표지를 무시 (표지를 지나가도록)
     "pk_lo": 140, "pk_hi": 175,   # 핑크 색상 범위 (OpenCV HSV 0~179)
     "sk_lo": 85, "sk_hi": 105,    # 하늘색 색상 범위
@@ -26,7 +26,7 @@ DEFAULTS = {
     "near": 0.0,            # 표지 아래끝이 화면 위에서 이 비율보다 아래로 와야 멈춤 (0 = 보이자마자, 클수록 가까이 와서 멈춤)
 }
 RANGES = {"on": (0, 1), "wait": (0.5, 30), "pass": (0.5, 10), "pk_lo": (0, 179), "pk_hi": (0, 179),
-          "sk_lo": (0, 179), "sk_hi": (0, 179), "pk_time": (0.1, 3.0), "s_min": (0, 255), "v_min": (0, 255),
+          "sk_lo": (0, 179), "sk_hi": (0, 179), "pk_time": (0.05, 3.0), "s_min": (0, 255), "v_min": (0, 255),
           "area": (0.0005, 0.05), "near": (0, 0.95)}
 
 
@@ -135,7 +135,7 @@ class ColorStop:
         if self.mode == "sky" and now >= self.until:      # 5초 끝 → 출발, 잠깐 하늘색 무시
             self.mode, self.ignore_until = "run", now + p["pass"]
         if self.mode == "run" and auto and now >= self.ignore_until:
-            if self.pk_since is not None and now - self.pk_since >= p["pk_time"]:
+            if self.pk_since is not None and now - self.pk_since >= p["pk_time"] - 1e-6:
                 self.mode = "pink"
                 print(f"[색 정지] 핑크 {p['pk_time']:.1f}초 → 정지 (웹에서 정지 후 다시 출발하면 재출발)")
             elif self.hits["sk"] >= 2:                    # 2프레임 연속 보이면 인정
@@ -199,7 +199,7 @@ PANEL = r"""
 </div>
 <script>
  const CS = __CS__;
- const CR = {pk_time:[0.1,3,0.1,'핑크 인정 시간(초)'], wait:[0.5,30,0.5,'하늘색 대기(초)'], pass:[0.5,10,0.5,'지나가는 시간(초)'],
+ const CR = {pk_time:[0.05,3,0.05,'핑크 인정 시간(초)'], wait:[0.5,30,0.5,'하늘색 대기(초)'], pass:[0.5,10,0.5,'지나가는 시간(초)'],
              pk_lo:[0,179,1,'핑크 색상 아래'], pk_hi:[0,179,1,'핑크 색상 위'],
              sk_lo:[0,179,1,'하늘색 색상 아래'], sk_hi:[0,179,1,'하늘색 색상 위'],
              s_min:[0,255,5,'채도 최소'], v_min:[0,255,5,'밝기 최소'],

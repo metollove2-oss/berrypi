@@ -48,7 +48,14 @@ for mark in ("pink", "sky"):
     mask, y0 = lab.make_mask(scene(mark, 170), S["roi_top"], S["thresh"])
     check(f"{mark} 표지는 선(검은색)으로 안 보임", mask[175 - y0:190 - y0, 147:173].mean() < 10)
 
-print("2) 핑크 = 0.5초 보이면 정지")
+print("2) 핑크 = 인정 시간 동안 보이면 정지 (아래 검사는 0.5초로 확인, 기본값은 0.1초)")
+c = C.ColorStop()
+c.update(scene(), True, 0.0, P)
+c.update(scene("pink"), True, 4.0, P)
+check("기본값 0.1초: 한 프레임만으론 아직", c.mode == "run")
+c.update(scene("pink"), True, 4.1, P)
+check("기본값 0.1초: 0.1초 계속 보이면 정지", c.mode == "pink")
+P = dict(P, pk_time=0.5)
 def feed(c, mark, t0, t1, auto=True, p=P, dt=0.05):
     t, out = t0, False
     while t <= t1 + 1e-9:
@@ -89,6 +96,7 @@ c.update(scene(), True, 0.0, P)
 feed(c, "pink", 4.0, 4.3, p=dict(P, pk_time=0.2))
 check("핑크 인정 시간 값 적용 (0.2초)", c.mode == "pink")
 
+P = dict(C.DEFAULTS)
 print("3) 하늘색 = 대기 후 출발")
 c = C.ColorStop()
 c.update(scene(), True, 0.0, P)

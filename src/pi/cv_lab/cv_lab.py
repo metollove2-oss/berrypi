@@ -98,7 +98,7 @@ def load_recovery():
         return None
 
 
-# [추가] 색 정지 (src/pi color_stop.py): 핑크 0.5초 보이면 정지, 하늘색 보면 5초 멈췄다가 출발
+# [추가] 색 정지 (src/pi color_stop.py): 핑크 0.1초 보이면 정지, 하늘색 보면 5초 멈췄다가 출발
 def load_color():
     try:
         import sys
