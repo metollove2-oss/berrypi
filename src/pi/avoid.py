@@ -29,12 +29,16 @@ DEFAULTS = {
     "center_right": 1.0,  # 핑크가 선 바로 앞(가운데)에 있으면: 1 = 오른쪽으로, 0 = 왼쪽으로
     "h_lo": 140, "h_hi": 175,   # 핑크 색상 범위 (OpenCV HSV 0~179)
     "s_min": 60, "v_min": 90,   # 채도 · 밝기 최소 (흰 바닥 · 그림자 무시)
-    "area": 0.004,        # 핑크로 볼 최소 크기 (잘라낸 화면 넓이 비율)
-    "near": 0.2,          # 가까운 핑크만: 핑크 아래끝이 잘라낸 화면 위에서 이 비율보다 아래일 때만 (멀리 있는 다음 갈림길 핑크 무시)
+    "area": 0.003,        # 핑크로 볼 최소 크기 (전체 화면 넓이 비율)
+    "near": 0.0,          # 가까운 핑크만: 핑크 아래끝이 화면 위에서 이 비율보다 아래일 때만 (0 = 보이면 다 씀. 다음 갈림길 핑크에 미리 반응하면 ↑)
     "kp": 1.5,            # dl_lab에서 피하는 동안 조향 세기 (조향 = kp × 오차)
+    "slow": 0.6,          # 핑크를 본 뒤 갈림길을 다 지날 때까지 속도 비율 (느리게 가야 꺾을 시간이 생김)
+    "pivot": 0.5,         # 꺾는 중 안쪽 바퀴를 거꾸로 돌리는 비율 (0 = 안쪽 바퀴 정지, 1 = 제자리 회전)
+    "aim": 0.25,          # 갈래가 화면 가운데에서 이 오차 안으로 들어오면 제자리 꺾기를 멈추고 보통 주행
 }
 RANGES = {"on": (0, 1), "wait": (1.0, 10.0), "hold": (0.2, 5.0), "center_right": (0, 1), "h_lo": (0, 179), "h_hi": (0, 179),
-          "s_min": (0, 255), "v_min": (0, 255), "area": (0.0005, 0.05), "near": (0, 0.9), "kp": (0.5, 3.0)}
+          "s_min": (0, 255), "v_min": (0, 255), "area": (0.0005, 0.05), "near": (0, 0.9), "kp": (0.5, 3.0),
+          "slow": (0.3, 1.0), "pivot": (0.0, 1.0), "aim": (0.1, 0.6)}
 CENTER = 0.08             # 핑크와 선의 가로 차이가 화면 폭의 이 비율 안이면 '가운데'
 KEEP = 0.05               # 가릴 때 지금 따라가는 선은 남기도록 선 위치에서 이만큼(화면 폭 비율) 떨어진 곳부터 가림
 
@@ -76,7 +80,7 @@ def apply_web(params, incoming):
 
 
 def detect_pink(bgr, p):
-    """잘라낸 카메라 화면(BGR)에서 가장 큰 핑크 덩어리. 없으면 None, 있으면 {"cx", "cy", "box", "area"}"""
+    """카메라 화면 전체(BGR)에서 가장 큰 핑크 덩어리 (선 찾기용으로 잘라낸 위쪽도 봄 → 카메라가 가팔라도 일찍 보임). 없으면 None, 있으면 {"cx", "cy", "box", "area"}"""
     import cv2
     if bgr is None or bgr.size == 0:
         return None
@@ -130,12 +134,12 @@ class PinkAvoid:
         self.turning = False      # 갈 쪽 갈래를 찾아서 꺾는 중
         self.width = 320
 
-    def update(self, bgr_roi, line_x, width, now, p, mask=None):
+    def update(self, bgr, line_x, width, now, p, mask=None):
         if p.get("on", 1) < 0.5:
             self.side, self.pink = None, None
             return None
         self.now, self.width = now, width
-        self.pink = detect_pink(bgr_roi, p)
+        self.pink = detect_pink(bgr, p)
         near = bool(self.pink and self.pink["near"])
         self.hits = self.hits + 1 if near else max(0, self.hits - 1)   # 한 프레임 놓쳐도 바로 0이 되지 않게
         if self.side:                                     # 이미 피하는 중: 방향은 그대로 기억 (화면에서 핑크가 사라져도)
@@ -179,6 +183,21 @@ class PinkAvoid:
                 return m, x
         return m, line_x
 
+    def speed_scale(self, p):
+        """피하는 중이면 느리게"""
+        return p["slow"] if self.side else 1.0
+
+    def drive(self, x, width, speed, p):
+        """꺾는 중이고 갈래가 아직 한쪽에 있으면 강하게 꺾는 바퀴 값 (left, right). 아니면 None (보통 주행)
+        바깥 바퀴 = 속도, 안쪽 바퀴 = −속도 × pivot → 90도 갈림길도 늦지 않게 돔"""
+        if not (self.side and self.turning) or x is None:
+            return None
+        err = (x - width / 2) / (width / 2)
+        if abs(err) < p["aim"]:
+            return None                                   # 갈래가 앞에 옴 → 보통 선 따라가기
+        sp = speed * p["slow"]
+        return (sp, -sp * p["pivot"]) if err > 0 else (-sp * p["pivot"], sp)
+
     def note(self):
         if not self.side:
             return ""
@@ -190,7 +209,7 @@ class PinkAvoid:
                 "pk_area": self.pink["area"] if self.pink else 0, "pk_side": self.side, "pk_center": self.center, "pk_turn": self.turning}
 
 
-def draw_avoid(view, av, y0):
+def draw_avoid(view, av, y0=0):
     """카메라 화면에 핑크 상자 + 피하는 방향"""
     import cv2
     if av.pink:
@@ -225,13 +244,15 @@ PANEL = r"""
  핑크가 선 왼쪽 = 오른쪽으로 · 선 오른쪽 = 왼쪽으로 · 직진 길 위 = 직진 안 하고 '가운데일 때' 방향 (1 오른쪽, 0 왼쪽)<br>
  멀리 있는 다음 갈림길 핑크에 미리 반응하면 '가까움' ↑, 핑크를 너무 늦게 보면 ↓<br>
  핑크를 한 번 보면 방향을 기억 (화면에서 사라져도) → 갈림길이 나오면 꺾음 · '갈림길 기다림' 안에 갈림길이 안 나오면 잊음<br>
- 갈림길을 다 못 돌고 돌아오면 '꺾은 뒤 유지' ↑ · 값은 자동 저장 (avoid.json)</p>
+ 갈림길을 다 못 돌고 돌아오면 '꺾은 뒤 유지' ↑ · 꺾는 게 늦으면 '피할 때 속도 비율' ↓ 또는 '안쪽 바퀴 거꾸로' ↑<br>
+ 너무 많이 돌아서 선을 지나치면 '안쪽 바퀴 거꾸로' ↓ 또는 '꺾기 끝' ↑ · 값은 자동 저장 (avoid.json)</p>
 </div>
 <script>
  const AV = __AV__;
  const AR = {wait:[1,10,0.5,'갈림길 기다림(초)'], hold:[0.2,5,0.1,'꺾은 뒤 유지(초)'], center_right:[0,1,1,'가운데일 때 (1 오른쪽)'],
              h_lo:[0,179,1,'핑크 색상 아래'], h_hi:[0,179,1,'핑크 색상 위'], s_min:[0,255,5,'채도 최소'],
-             v_min:[0,255,5,'밝기 최소'], area:[0.0005,0.05,0.0005,'최소 크기'], near:[0,0.9,0.05,'가까움 (클수록 가까운 것만)'], kp:[0.5,3,0.1,'조향 세기 (dl_lab)']};
+             v_min:[0,255,5,'밝기 최소'], area:[0.0005,0.05,0.0005,'최소 크기'], near:[0,0.9,0.05,'가까움 (클수록 가까운 것만)'], kp:[0.5,3,0.1,'조향 세기 (dl_lab)'],
+             slow:[0.3,1,0.05,'피할 때 속도 비율'], pivot:[0,1,0.05,'꺾을 때 안쪽 바퀴 거꾸로'], aim:[0.1,0.6,0.05,'꺾기 끝 (가운데 오차)']};
  (function(){
    const g=id=>document.getElementById(id);
    g('asliders').innerHTML = Object.keys(AR).map(k=>`<div class="asl"><span>${AR[k][3]}</span><input id="av_${k}" type="range" min="${AR[k][0]}" max="${AR[k][1]}" step="${AR[k][2]}" value="${AV[k]}"><b id="av_${k}v">${AV[k]}</b></div>`).join('');

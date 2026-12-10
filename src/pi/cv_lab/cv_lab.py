@@ -495,7 +495,7 @@ def main():
             try:
                 mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
                 x = find_line_x(mask, s["look"])
-                if pav and pav.update(frame[y0:], x, frame.shape[1], now, AP, mask) and x is not None:   # [추가] 핑크 회피
+                if pav and pav.update(frame, x, frame.shape[1], now, AP, mask) and x is not None:   # [추가] 핑크 회피
                     mask, x = pav.follow(mask, x, find_line_x, s["look"])   #   핑크 쪽을 가리고 반대쪽 갈래를 따라감
                 if x is not None:
                     err = line_error(x, frame.shape[1]) - s["center"]   # [추가] 카메라 중심 보정
@@ -522,14 +522,18 @@ def main():
                 armed = auto or testing
                 link.send(f"ARM,{int(armed)}\n")
             moving = auto and steer is not None and scale > 0   # 계속 놓치거나 위험 구간이면 정지
+            pv = pav.drive(x, frame.shape[1], s["speed"] * scale, AP) if (pav and moving) else None   # [추가] 핑크 회피
+            slow = pav.speed_scale(AP) if pav else 1.0          #   피하는 중엔 느리게
             if testing and scale > 0:                        # [추가] 직진 시험: 선과 상관없이 조향 0 + trim
                 left, right = mix(s["speed"] * scale, trimmed(0.0, s["trim"]))
                 note = f"STRAIGHT TEST  trim {s['trim']:+.2f}"
             elif auto and rmode == "back":                   # [추가] 탈선 복귀: 정해진 각도로 후진
                 left, right = mix(-BP["back_speed"], recov.steer)
                 note = recov.note(rmode, BP)
+            elif pv:                                         # [추가] 핑크 회피: 갈래 쪽으로 강하게 꺾기
+                left, right = pv
             elif moving:
-                left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(steer)), drive_steer(steer, s))
+                left, right = mix(s["speed"] * scale * slow * (1 - SLOWDOWN * abs(steer)), drive_steer(steer, s))
             else:
                 left = right = 0.0
                 if rmode in ("pause", "fail"):
@@ -557,7 +561,7 @@ def main():
             view = draw(frame, y0, mask, s["look"], x, steer, moving, note)
             view = draw_center(view, y0, s["center"], frame.shape[1])   # [추가]
             if pav:
-                view = amod.draw_avoid(view, pav, y0)                    # [추가] 핑크 상자 + 피하는 방향
+                view = amod.draw_avoid(view, pav)                    # [추가] 핑크 상자 + 피하는 방향
             view = draw_safety(view, zone, dist, frame.shape[1])        # [추가]
             with lock:
                 st["view"] = view

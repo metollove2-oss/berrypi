@@ -49,6 +49,8 @@ def scene(kind, pink=None, fy=235):
         cv2.rectangle(img, (245, 200), (280, 230), PINK, -1)
     elif pink == "center":
         cv2.rectangle(img, (145, 140), (175, 170), PINK, -1)
+    elif pink == "top":                                  # 잘라낸 위쪽에만 보이는 핑크
+        cv2.rectangle(img, (148, 40), (172, 70), PINK, -1)
     elif pink == "far":                                  # 멀리 있는 (다음 갈림길) 핑크
         cv2.rectangle(img, (60, 110), (90, 128), PINK, -1)
     return img
@@ -58,7 +60,7 @@ def run(img, av, now, p):
     mask, y0 = lab.make_mask(img, S["roi_top"], S["thresh"])
     x = lab.find_line_x(mask, S["look"])
     x0 = x
-    if av.update(img[y0:], x, img.shape[1], now, p, mask) and x is not None:
+    if av.update(img, x, img.shape[1], now, p, mask) and x is not None:
         mask, x = av.follow(mask, x, lab.find_line_x, S["look"])
     return x0, x
 
@@ -67,10 +69,10 @@ P = dict(A.DEFAULTS)
 print("1) 핑크 찾기")
 mask, y0 = lab.make_mask(scene("Y", "left"), S["roi_top"], S["thresh"])
 check("핑크는 선(검은색)으로 안 보임", mask[200 - y0:230 - y0, 45:70].mean() < 10)
-d = A.detect_pink(scene("Y", "left")[y0:], P)
+d = A.detect_pink(scene("Y", "left"), P)
 check("핑크 찾음 (왼쪽)", d is not None and d["cx"] < 100, f"{d}")
-check("핑크 없으면 None", A.detect_pink(scene("Y")[y0:], P) is None)
-check("검은 선 · 흰 바닥은 핑크 아님", A.detect_pink(scene("T")[y0:], P) is None)
+check("핑크 없으면 None", A.detect_pink(scene("Y"), P) is None)
+check("검은 선 · 흰 바닥은 핑크 아님", A.detect_pink(scene("T"), P) is None)
 
 print("2) Y 갈림길")
 av = A.PinkAvoid()
@@ -108,8 +110,12 @@ _, x = run(scene("T", "right"), av, 0.1, P)
 check("T에서 핑크 오른쪽 → 왼쪽으로", x < 145, f"x {x:.0f}")
 av = A.PinkAvoid()
 for t in (0.0, 0.05):
-    run(scene("T", "far"), av, t, P)
-check("멀리 있는 핑크는 무시", av.side is None)
+    run(scene("T", "far"), av, t, dict(P, near=0.6))
+check("'가까움'을 올리면 멀리 있는 핑크는 무시", av.side is None)
+av = A.PinkAvoid()
+for t in (0.0, 0.05):
+    run(scene("I", "top"), av, t, P)
+check("선 찾는 영역 위쪽(잘라낸 곳)에 보이는 핑크도 찾음 (카메라가 가팔라도)", av.side is not None)
 
 print("4) 시간 · 잡음")
 av = A.PinkAvoid()
@@ -147,6 +153,17 @@ for t in (0.0, 0.05):
     run(scene("Y", "left"), av, t, dict(P, on=0))
 check("사용 끄면 피하지 않음", av.side is None)
 
+print("4-1) 꺾는 바퀴 값")
+av = A.PinkAvoid()
+for t in (0.0, 0.05):
+    run(scene("R", "center"), av, t, P)
+_, x = run(scene("R", "center"), av, 0.1, P)
+pv = av.drive(x, 320, 0.35, P)
+check("꺾는 중 갈래가 오른쪽 → 왼쪽 바퀴 앞, 오른쪽 바퀴 뒤", pv is not None and pv[0] > 0 > pv[1], f"{pv}")
+check("갈래가 가운데로 오면 보통 주행", av.drive(160, 320, 0.35, P) is None)
+check("피하는 중엔 느리게", av.speed_scale(P) == P["slow"] and A.PinkAvoid().speed_scale(P) == 1.0)
+check("기다리는 중(아직 갈래 없음)엔 강하게 안 꺾음", A.PinkAvoid().drive(250, 320, 0.35, P) is None)
+
 print("5) 웹 값")
 p = dict(A.DEFAULTS)
 check("범위 제한", A.apply_web(p, {"hold": 99, "kp": -1, "x": 3}) and p["hold"] == 5.0 and p["kp"] == 0.5)
@@ -155,6 +172,6 @@ view = np.zeros((240, 640, 3), np.uint8)
 av = A.PinkAvoid()
 for t in (0.0, 0.05):
     run(scene("Y", "left"), av, t, P)
-check("화면 표시 오류 없음", A.draw_avoid(view, av, 108) is view)
+check("화면 표시 오류 없음", A.draw_avoid(view, av) is view)
 
 print(f"\n통과 {ok} / 실패 {fail}")
