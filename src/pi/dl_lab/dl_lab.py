@@ -88,15 +88,15 @@ def load_recovery():
         return None
 
 
-# [추가] 핑크 회피 (src/pi avoid.py): 갈림길에서 핑크 마커가 있는 갈래는 피하고 반대쪽으로
-def load_avoid():
+# [추가] 색 정지 (src/pi color_stop.py): 핑크 보면 정지, 노란색 보면 5초 멈췄다가 출발
+def load_color():
     try:
         import sys
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        import avoid
-        return avoid
+        import color_stop
+        return color_stop
     except Exception as e:
-        print("핑크 회피 사용 안 함 (avoid.py 없음):", e)
+        print("색 정지 사용 안 함 (color_stop.py 없음):", e)
         return None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -437,9 +437,9 @@ def main():
     rmod = load_recovery()                                   # [추가] 탈선 복귀
     BP = rmod.load_params() if rmod else {}                  #   후진 매개변수 (웹 '탈선 복귀' 칸, recovery.json)
     recov = rmod.Recovery() if rmod else None
-    amod = load_avoid()                                      # [추가] 핑크 회피
-    AP = amod.load_params() if amod else {}                  #   웹 '핑크 회피' 칸, avoid.json
-    pav = amod.PinkAvoid() if amod else None
+    cmod = load_color()                                      # [추가] 색 정지
+    CP = cmod.load_params() if cmod else {}                  #   웹 '색 정지' 칸, colorstop.json
+    cst = cmod.ColorStop() if cmod else None
     link.send(f"TH,{CAUTION_CM * 10},{DANGER_CM * 10},{EMERG_CM * 10}\n")   # [추가] 경고음 구간을 파이 설정과 맞춤
     S = dict(SETTINGS)
     S["trim"], S["turn"] = load_trim(), load_turn()          # [추가]
@@ -485,10 +485,6 @@ def main():
                 auto = st["auto"]
             mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
             line_x = find_line_x(mask, s["look"])
-            avoiding = False
-            if pav and pav.update(frame, line_x, frame.shape[1], now, AP, mask) and line_x is not None:   # [추가] 핑크 회피
-                mask, line_x = pav.follow(mask, line_x, find_line_x, s["look"])   #   핑크 쪽을 가리고 반대쪽 갈래를 따라감
-                avoiding = True
             probs = steer = None
             mode, note = "-", ""
             t0 = time.time()
@@ -500,17 +496,12 @@ def main():
                 note = f"{mode.upper()}  {names[idx]} {p:.0%} -> steer {model_steer:+.2f}  ({ms:.0f}ms)"
                 if mode != "model":
                     note = f"{mode.upper()} {lost}  " + ("steer {:+.2f}".format(steer) if steer is not None else "line lost")
-                if avoiding:                                 # [추가] 모델은 핑크를 모름 → 가린 화면의 선으로 조향
-                    err = (line_x - frame.shape[1] / 2) / (frame.shape[1] / 2)
-                    steer = max(-1.0, min(1.0, AP["kp"] * err))
-                    mode, lost, last_steer = "avoid", 0, steer
-                    note = pav.note() + f"  steer {steer:+.2f}"
             except NotImplementedError as e:
                 note = f"{e} 아직"
             except cv2.error as e:
                 note = "모델 입력 오류: P1의 모양 (1, 3, 66, 200) float32 확인"
                 print(e)
-            seen = mode in ("model", "avoid")                         # [추가] 탈선 복귀: 모델이 선을 보고 정한 조향인가
+            seen = mode == "model"                           # [추가] 탈선 복귀: 모델이 선을 보고 정한 조향인가
             rmode = recov.update(seen, steer if seen else None, mode == "stop", auto, now, BP) if recov else "none"
             # [추가] 충돌 방지: 거리 → 구간 → 속도 비율
             dist = link.distance_cm()
@@ -520,15 +511,14 @@ def main():
                 link.send(f"ARM,{int(auto)}\n")
                 armed = auto
             moving = auto and steer is not None and scale > 0   # 선을 계속 놓치거나 위험 구간이면 정지
-            pv = pav.drive(line_x, frame.shape[1], s["speed"] * scale, AP) if (pav and moving) else None   # [추가] 핑크 회피
-            slow = pav.speed_scale(AP) if pav else 1.0          #   피하는 중엔 느리게
+            if cst and cst.update(frame, auto, now, CP) and moving:   # [추가] 색 정지: 핑크 = 정지, 노란색 = 대기
+                moving = False
+                note = cst.note()
             if auto and not moving and rmode == "back":     # [추가] 탈선 복귀: 정해진 각도로 후진
                 left, right = mix(-BP["back_speed"], recov.steer)
                 note = recov.note(rmode, BP)
-            elif pv:                                         # [추가] 핑크 회피: 갈래 쪽으로 강하게 꺾기
-                left, right = pv
             elif moving:
-                left, right = mix(s["speed"] * scale * slow * (1 - SLOWDOWN * abs(steer)), drive_steer(steer, s))
+                left, right = mix(s["speed"] * scale * (1 - SLOWDOWN * abs(steer)), drive_steer(steer, s))
             else:
                 left = right = 0.0
                 if rmode in ("pause", "fail"):
@@ -539,15 +529,15 @@ def main():
                 lcd.update(left, right, zone, dist)          # [추가] 속도계 LCD
             view = draw(frame, y0, mask, s["look"], line_x, probs, names, steer, mode, moving, note)
             view = draw_safety(view, zone, dist, frame.shape[1])        # [추가]
-            if pav:
-                view = amod.draw_avoid(view, pav)                    # [추가] 핑크 상자 + 피하는 방향
+            if cst:
+                view = cmod.draw_color(view, cst)                       # [추가] 표지 상자 + 정지 상태
             with lock:
                 st["view"] = view
                 st["info"] = {"note": note, "cmd": cmd.strip(), "mode": mode, "moving": moving,
                               "probs": None if probs is None else [round(float(v), 3) for v in probs],
                               "zone": zone, "dist": dist, "scale": round(scale, 2),   # [추가]
                               "back": rmode, "tries": recov.tries if recov else 0,       # [추가] 탈선 복귀
-                              **(pav.status() if pav else {})}                          # [추가] 핑크 회피
+                              **(cst.status() if cst else {})}                          # [추가] 색 정지
 
     threading.Thread(target=loop, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()   # [추가]
@@ -565,7 +555,7 @@ def main():
     @app.route("/")
     def index():
         return PAGE.replace("__S__", json.dumps(S)).replace("<!--RECOVERY-->", rmod.panel_html(BP) if rmod else "")\
-            .replace("<!--AVOID-->", amod.panel_html(AP) if amod else "")
+            .replace("<!--COLOR-->", cmod.panel_html(CP) if cmod else "")
 
     @app.route("/frame")
     def frame_jpg():
@@ -586,8 +576,8 @@ def main():
         d = request.get_json(silent=True) or {}
         if rmod:
             rmod.apply_web(BP, d.get("b"))                   # [추가] 탈선 복귀 매개변수 (따로 받음)
-        if amod:
-            amod.apply_web(AP, d.get("a"))                   # [추가] 핑크 회피 매개변수
+        if cmod:
+            cmod.apply_web(CP, d.get("c"))                   # [추가] 색 정지 매개변수
         with lock:
             st["auto"], st["beat"] = bool(d.get("auto")), time.time()
             for k, v in (d.get("s") or {}).items():
@@ -639,7 +629,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <div id="sliders"></div>
 <p style="color:#999;font-size:13px">MODEL = 모델로 주행 · HOLD = 선을 잠깐 놓쳐 하던 조향 · STOP = 선을 계속 놓쳐 정지 · 창을 닫으면 0.5초 안에 정지 · 20cm 안 감속, 15cm 안 정지, 8cm 안 아두이노 비상 정지</p>
 <!--RECOVERY-->
-<!--AVOID-->
+<!--COLOR-->
 <script>
  const S = __S__, R = {speed:[0.05,0.7,0.05], thresh:[0,255,5], roi_top:[0,0.8,0.05], look:[0.1,0.9,0.05], trim:[-0.3,0.3,0.01], turn:[1,3,0.1]};
  let auto=false; const $=id=>document.getElementById(id);
@@ -648,9 +638,9 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
  const render=()=>{$('go').textContent=auto?'정지 (Space)':'출발 (Space)'; $('go').classList.toggle('on',auto);};
  $('go').onclick=()=>{auto=!auto;render()};
  document.onkeydown=e=>{if(e.key===' '){e.preventDefault();auto=!auto;render()}};
- (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,s:S,b:(typeof B!=='undefined'?B:{}),a:(typeof AV!=='undefined'?AV:{})})})).json();
+ (async function poll(){try{const r=await(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto,s:S,b:(typeof B!=='undefined'?B:{}),c:(typeof CS!=='undefined'?CS:{})})})).json();
    $('info').textContent=`${r.note||''}  ·  명령 ${r.cmd||'-'}`;
-   showWarn(r); window.showBack&&showBack(r); window.showAvoid&&showAvoid(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
+   showWarn(r); window.showBack&&showBack(r); window.showColor&&showColor(r);}catch(e){showWarn(null);} setTimeout(poll,100);})();   // [추가] 응답을 받은 뒤 다음 요청 (요청이 밀리지 않게)
  // [추가] 화면: 한 장씩 받아 바로 다음 장 요청 (스트림처럼 버퍼에 쌓여 늦어지지 않음)
  (function(){const v=$('video'); const next=()=>{v.src='/frame?'+Date.now()};
    v.onload=()=>setTimeout(next,40); v.onerror=()=>setTimeout(next,300); next();})();
