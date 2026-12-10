@@ -24,7 +24,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PARAM_FILE = os.path.join(ROOT, "avoid.json")
 DEFAULTS = {
     "on": 1.0,            # 사용
-    "hold": 1.5,          # 핑크가 안 보인 뒤에도 계속 피하는 시간(초) = 갈림길을 다 지나는 시간
+    "wait": 4.0,          # 핑크를 본 뒤 갈림길(갈 쪽 갈래)이 나올 때까지 기다리는 최대 시간(초). 핑크가 화면에서 사라져도 계속 기억
+    "hold": 1.0,          # 갈래로 꺾기 시작한 뒤, 갈래가 따로 안 보이게 된 다음에도 더 피하는 시간(초)
     "center_right": 1.0,  # 핑크가 선 바로 앞(가운데)에 있으면: 1 = 오른쪽으로, 0 = 왼쪽으로
     "h_lo": 140, "h_hi": 175,   # 핑크 색상 범위 (OpenCV HSV 0~179)
     "s_min": 70, "v_min": 110,  # 채도 · 밝기 최소 (흰 바닥 · 그림자 무시)
@@ -32,7 +33,7 @@ DEFAULTS = {
     "near": 0.35,         # 가까운 핑크만: 핑크 아래끝이 잘라낸 화면 위에서 이 비율보다 아래일 때만 (멀리 있는 다음 갈림길 핑크 무시)
     "kp": 1.5,            # dl_lab에서 피하는 동안 조향 세기 (조향 = kp × 오차)
 }
-RANGES = {"on": (0, 1), "hold": (0.2, 5.0), "center_right": (0, 1), "h_lo": (0, 179), "h_hi": (0, 179),
+RANGES = {"on": (0, 1), "wait": (1.0, 10.0), "hold": (0.2, 5.0), "center_right": (0, 1), "h_lo": (0, 179), "h_hi": (0, 179),
           "s_min": (0, 255), "v_min": (0, 255), "area": (0.0005, 0.05), "near": (0, 0.9), "kp": (0.5, 3.0)}
 CENTER = 0.08             # 핑크와 선의 가로 차이가 화면 폭의 이 비율 안이면 '가운데'
 KEEP = 0.05               # 가릴 때 지금 따라가는 선은 남기도록 선 위치에서 이만큼(화면 폭 비율) 떨어진 곳부터 가림
@@ -123,15 +124,29 @@ class PinkAvoid:
     """매 프레임 update() → 피할 쪽("left" / "right") 또는 None"""
 
     def __init__(self):
-        self.side, self.until, self.hits, self.pink, self.center = None, 0.0, 0, None, False
+        self.side, self.hits, self.pink, self.center = None, 0, None, False
+        self.seen_t = self.branch_t = self.now = 0.0
+        self.turning = False      # 갈 쪽 갈래를 찾아서 꺾는 중
+        self.width = 320
 
     def update(self, bgr_roi, line_x, width, now, p, mask=None):
         if p.get("on", 1) < 0.5:
             self.side, self.pink = None, None
             return None
+        self.now, self.width = now, width
         self.pink = detect_pink(bgr_roi, p)
         self.hits = self.hits + 1 if self.pink else 0
-        if self.hits >= 2:                                # 2프레임 연속 보이면 인정
+        if self.side:                                     # 이미 피하는 중: 방향은 그대로 기억 (화면에서 핑크가 사라져도)
+            if self.pink:
+                self.seen_t = now
+            if self.turning and now - self.branch_t > p["hold"]:
+                self.side = None                          # 갈래로 꺾었고 다 지남
+            elif not self.turning and now - self.seen_t > p["wait"]:
+                self.side = None                          # 갈림길이 안 나옴 → 잊음
+            if self.side is None:
+                self.turning = False
+            return self.side
+        if self.hits >= 2:                                # 2프레임 연속 보이면 인정 → 방향 정하고 기억
             ref = trunk_x(mask)
             ref = ref if ref is not None else (line_x if line_x is not None else width / 2)
             dx = self.pink["cx"] - ref
@@ -141,9 +156,7 @@ class PinkAvoid:
             else:
                 self.side = "left" if dx < 0 else "right"
                 self.center = False
-            self.until = now + p["hold"]
-        elif self.side and now > self.until:
-            self.side = None                              # 갈림길을 다 지남
+            self.seen_t, self.turning = now, False
         return self.side
 
     def blind(self, mask, line_x):
@@ -158,6 +171,8 @@ class PinkAvoid:
         for lk in (look, (look + 1) / 2, 0.92):
             x = find(m, lk)
             if x is not None:
+                if line_x is None or abs(x - line_x) > self.width * CENTER:
+                    self.turning, self.branch_t = True, self.now   # 갈래가 따로 보임 = 꺾는 중
                 return m, x
         return m, line_x
 
@@ -165,10 +180,10 @@ class PinkAvoid:
         if not self.side:
             return ""
         where = "C" if self.center else ("L" if self.side == "left" else "R")
-        return f"PINK {where} -> GO {'RIGHT' if self.side == 'left' else 'LEFT'}"
+        return f"{'TURN' if self.turning else 'WAIT'} PINK {where} -> GO {'RIGHT' if self.side == 'left' else 'LEFT'}"
 
     def status(self):
-        return {"pk_seen": self.pink is not None, "pk_side": self.side, "pk_center": self.center}
+        return {"pk_seen": self.pink is not None, "pk_side": self.side, "pk_center": self.center, "pk_turn": self.turning}
 
 
 def draw_avoid(view, av, y0):
@@ -204,11 +219,12 @@ PANEL = r"""
  <p>갈림길 바로 앞, 막고 싶은 갈래 쪽 선 옆에 핑크 → 반대쪽 갈래로 감 (신호등 빨간불처럼)<br>
  핑크가 선 왼쪽 = 오른쪽으로 · 선 오른쪽 = 왼쪽으로 · 직진 길 위 = 직진 안 하고 '가운데일 때' 방향 (1 오른쪽, 0 왼쪽)<br>
  멀리 있는 다음 갈림길 핑크에 미리 반응하면 '가까움' ↑, 핑크를 너무 늦게 보면 ↓<br>
- 유지 시간 = 핑크가 안 보인 뒤에도 계속 피하는 시간 (갈림길을 다 지날 만큼) · 값은 자동 저장 (avoid.json)</p>
+ 핑크를 한 번 보면 방향을 기억 (화면에서 사라져도) → 갈림길이 나오면 꺾음 · '갈림길 기다림' 안에 갈림길이 안 나오면 잊음<br>
+ 갈림길을 다 못 돌고 돌아오면 '꺾은 뒤 유지' ↑ · 값은 자동 저장 (avoid.json)</p>
 </div>
 <script>
  const AV = __AV__;
- const AR = {hold:[0.2,5,0.1,'유지 시간(초)'], center_right:[0,1,1,'가운데일 때 (1 오른쪽)'],
+ const AR = {wait:[1,10,0.5,'갈림길 기다림(초)'], hold:[0.2,5,0.1,'꺾은 뒤 유지(초)'], center_right:[0,1,1,'가운데일 때 (1 오른쪽)'],
              h_lo:[0,179,1,'핑크 색상 아래'], h_hi:[0,179,1,'핑크 색상 위'], s_min:[0,255,5,'채도 최소'],
              v_min:[0,255,5,'밝기 최소'], area:[0.0005,0.05,0.0005,'최소 크기'], near:[0,0.9,0.05,'가까움 (클수록 가까운 것만)'], kp:[0.5,3,0.1,'조향 세기 (dl_lab)']};
  (function(){
@@ -221,6 +237,7 @@ PANEL = r"""
      if(!r) return;
      const el=g('avinfo'), T={left:'핑크가 왼쪽 → 오른쪽 갈래로', right:'핑크가 오른쪽 → 왼쪽 갈래로'};
      el.textContent = (r.pk_side ? (r.pk_center ? '직진 길에 핑크 → ' + (r.pk_side=='left'?'오른쪽':'왼쪽') + '으로' : T[r.pk_side]) : (AV.on>=0.5 ? '대기' : '꺼짐')) + (r.pk_seen ? '  · 핑크 보임' : '');
+     if(r.pk_side) el.textContent = (r.pk_turn ? '[꺾는 중] ' : '[갈림길 기다리는 중] ') + el.textContent;
      el.className = r.pk_side ? 'on' : '';
    };
  })();

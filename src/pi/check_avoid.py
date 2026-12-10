@@ -118,8 +118,21 @@ check("1프레임만 보이면 아직 안 피함 (잡음 무시)", av.side is No
 run(scene("Y", "left"), av, 0.05, P)
 x0, x = run(scene("Y"), av, 1.0, P)
 check("핑크가 사라져도 유지 시간 동안 계속 피함", av.side == "left" and x > x0 + 20, f"x {x0:.0f} → {x:.0f}")
-run(scene("Y"), av, 0.05 + P["hold"] + 0.1, P)
-check("유지 시간이 지나면 끝", av.side is None)
+run(scene("I"), av, 1.2, P)
+run(scene("I"), av, 1.2 + P["hold"] + 0.1, P)
+check("꺾고 나서 (갈래가 따로 안 보임) 유지 시간이 지나면 끝", av.side is None)
+av = A.PinkAvoid()
+for t in (0.0, 0.05):
+    run(scene("I", "center"), av, t, P)
+run(scene("I"), av, 2.0, P)
+check("핑크가 화면에서 사라져도 갈림길까지 방향 기억", av.side == "left" and not av.turning)
+x0, x = run(scene("R"), av, 3.0, P)
+check("나중에 갈림길이 나오면 그때 꺾음", av.turning and x > 200, f"x {x:.0f}")
+av = A.PinkAvoid()
+for t in (0.0, 0.05):
+    run(scene("I", "center"), av, t, P)
+run(scene("I"), av, 0.05 + P["wait"] + 0.1, P)
+check("갈림길 기다림 시간 안에 갈림길이 없으면 잊음", av.side is None)
 av = A.PinkAvoid()
 for t in (0.0, 0.05):
     run(scene("I", "center"), av, t, P)
