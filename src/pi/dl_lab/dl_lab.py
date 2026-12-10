@@ -487,8 +487,7 @@ def main():
             line_x = find_line_x(mask, s["look"])
             avoiding = False
             if pav and pav.update(frame[y0:], line_x, frame.shape[1], now, AP, mask) and line_x is not None:   # [추가] 핑크 회피
-                mask = pav.blind(mask, line_x)    #   핑크 쪽 갈래를 가리고 선을 다시 찾음
-                line_x = find_line_x(mask, s["look"]) or line_x
+                mask, line_x = pav.follow(mask, line_x, find_line_x, s["look"])   #   핑크 쪽을 가리고 반대쪽 갈래를 따라감
                 avoiding = True
             probs = steer = None
             mode, note = "-", ""

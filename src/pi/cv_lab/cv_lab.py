@@ -496,8 +496,7 @@ def main():
                 mask, y0 = make_mask(frame, s["roi_top"], s["thresh"])
                 x = find_line_x(mask, s["look"])
                 if pav and pav.update(frame[y0:], x, frame.shape[1], now, AP, mask) and x is not None:   # [추가] 핑크 회피
-                    mask = pav.blind(mask, x)     #   핑크 쪽 갈래를 가리고 선을 다시 찾음 → 반대쪽 갈래로
-                    x = find_line_x(mask, s["look"]) or x
+                    mask, x = pav.follow(mask, x, find_line_x, s["look"])   #   핑크 쪽을 가리고 반대쪽 갈래를 따라감
                 if x is not None:
                     err = line_error(x, frame.shape[1]) - s["center"]   # [추가] 카메라 중심 보정
                     dt = now - prev_t if lost == 0 else 0.0  # 놓쳤다가 다시 찾은 첫 프레임: D 생략 (dt 0 → 변화 0)

@@ -59,8 +59,7 @@ def run(img, av, now, p):
     x = lab.find_line_x(mask, S["look"])
     x0 = x
     if av.update(img[y0:], x, img.shape[1], now, p, mask) and x is not None:
-        mask = av.blind(mask, x)
-        x = lab.find_line_x(mask, S["look"]) or x
+        mask, x = av.follow(mask, x, lab.find_line_x, S["look"])
     return x0, x
 
 

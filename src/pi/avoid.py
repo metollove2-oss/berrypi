@@ -147,8 +147,19 @@ class PinkAvoid:
         return self.side
 
     def blind(self, mask, line_x):
-        """피하는 중이면 핑크 쪽을 가린 마스크 (직진 길 위 핑크면 직진 길도 가림)"""
-        return blind(mask, self.side, line_x, self.center) if self.side else mask
+        """피하는 중이면 핑크 쪽과 지금 달리는 선(직진 길)을 가린 마스크 → 갈 쪽 갈래만 남음"""
+        return blind(mask, self.side, line_x, True) if self.side else mask
+
+    def follow(self, mask, line_x, find, look):
+        """피하는 중: 가린 마스크에서 갈 쪽 갈래 위치. 살펴보는 띠를 지나간 갈래도 아래 띠에서 계속 찾아서
+        90도 갈림길에서도 끝까지 꺾음. 갈래가 아직 안 보이면 지금 선(line_x)을 그대로 따라감
+        반환: (가린 마스크, 따라갈 x)"""
+        m = self.blind(mask, line_x)
+        for lk in (look, (look + 1) / 2, 0.92):
+            x = find(m, lk)
+            if x is not None:
+                return m, x
+        return m, line_x
 
     def note(self):
         if not self.side:
