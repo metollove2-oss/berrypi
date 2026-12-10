@@ -84,6 +84,9 @@ def detect(hsv, lo, hi, p):
     return {"box": (x, y, w, h), "area": round(float(area), 4), "near": (y + h) >= p["near"] * m.shape[0]}
 
 
+RESTART_OFF = 1.0     # 출발이 이 시간(초) 넘게 꺼져 있다가 켜져야 '다시 출발' (핑크 정지 풀림)
+
+
 class ColorStop:
     """매 프레임 update() → True면 바퀴를 멈춤"""
 
@@ -94,15 +97,21 @@ class ColorStop:
         self.pk = self.ye = None
         self.hits = {"pk": 0, "ye": 0}
         self.was_auto = False
+        self.off_t = None          # 출발이 꺼진 시각 (웹 신호가 잠깐 끊긴 것과 진짜 '정지'를 구분)
         self.now = 0.0
 
     def update(self, bgr, auto, now, p):
         import cv2
         self.now = now
-        if auto and not self.was_auto:                    # 웹에서 다시 출발: 핑크 정지 풀고 잠깐 표지 무시
-            if self.mode != "run":
-                self.mode = "run"
-            self.ignore_until = now + p["pass"]
+        if not auto and self.off_t is None:
+            self.off_t = now
+        if auto and not self.was_auto:
+            # 웹 신호가 잠깐 끊겨도(0.5초) 출발이 꺼졌다 켜진 것처럼 보임 → 1초 넘게 꺼져 있었을 때만 '다시 출발'로 봄
+            if self.off_t is not None and now - self.off_t >= RESTART_OFF:
+                self.mode = "run"                         # 핑크 정지 풀고 잠깐 표지 무시
+                self.ignore_until = now + p["pass"]
+        if auto:
+            self.off_t = None
         self.was_auto = auto
         if p.get("on", 1) < 0.5:
             self.mode, self.pk, self.ye = "run", None, None
@@ -111,7 +120,7 @@ class ColorStop:
         self.pk = detect(hsv, p["pk_lo"], p["pk_hi"], p)
         self.ye = detect(hsv, p["ye_lo"], p["ye_hi"], p)
         for k, d in (("pk", self.pk), ("ye", self.ye)):
-            self.hits[k] = self.hits[k] + 1 if (d and d["near"]) else 0
+            self.hits[k] = self.hits[k] + 1 if (d and d["near"]) else max(0, self.hits[k] - 1)
         if self.mode == "yellow" and now >= self.until:   # 5초 끝 → 출발, 잠깐 노란색 무시
             self.mode, self.ignore_until = "run", now + p["pass"]
         if self.mode == "run" and auto and now >= self.ignore_until:
@@ -135,6 +144,7 @@ class ColorStop:
 
     def status(self):
         return {"cs_mode": self.mode, "cs_left": round(self.left(), 1),
+                "cs_ign": round(max(0.0, self.ignore_until - self.now), 1),
                 "cs_pk": self.pk is not None, "cs_ye": self.ye is not None}
 
 
@@ -194,6 +204,7 @@ PANEL = r"""
      const seen = (r.cs_pk ? '  · 핑크 보임' : '') + (r.cs_ye ? '  · 노란색 보임' : '');
      el.textContent = (r.cs_mode=='pink' ? '핑크 → 정지 (정지 누르고 다시 출발하면 감)' :
                        r.cs_mode=='yellow' ? '노란색 → 대기 ' + r.cs_left + '초 남음' :
+                       r.cs_ign > 0 ? '출발 직후 표지 무시 ' + r.cs_ign + '초' :
                        (CS.on>=0.5 ? '대기' : '꺼짐')) + seen;
      el.className = r.cs_mode=='run' ? '' : r.cs_mode;
    };
