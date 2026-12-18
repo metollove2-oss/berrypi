@@ -604,7 +604,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <div><button id="go">출발 (Space)</button></div>
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
-<p style="color:#999;font-size:13px">MODEL = 모델로 주행 · HOLD = 선을 잠깐 놓쳐 하던 조향 · STOP = 선을 계속 놓쳐 정지 · 창을 닫으면 0.5초 안에 정지 · 20cm 안 감속, 15cm 안 정지, 8cm 안 아두이노 비상 정지</p>
+<p style="color:#999;font-size:13px">MODEL = 모델로 주행 · HOLD = 선을 잠깐 놓쳐 하던 조향 · STOP = 선을 계속 놓쳐 정지 · 창을 닫으면 0.5초 안에 정지 · 25cm 안 감속, 15cm 안 정지 (아두이노도 함께 정지)</p>
 <!--RECOVERY-->
 <!--COLOR-->
 <script>

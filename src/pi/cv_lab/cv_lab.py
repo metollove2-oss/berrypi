@@ -634,7 +634,7 @@ PAGE = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <div><button id="go">출발 (Space)</button><button id="rec">녹화 (R)</button><button id="test" style="background:#8e24aa">직진 시험 2초 (T)</button></div>
 <div class="info" id="info">-</div>
 <div id="sliders"></div>
-<p style="color:#999;font-size:13px">창을 닫거나 연결이 끊기면 0.5초 안에 정지 · 선을 잠깐 놓치면 하던 대로(HOLD), 6프레임 연속 놓치면 후진해서 다시 찾기 (아래 탈선 복귀 칸, 끄면 정지) · 20cm 안 감속, 15cm 안 정지, 8cm 안 아두이노 비상 정지<br>
+<p style="color:#999;font-size:13px">창을 닫거나 연결이 끊기면 0.5초 안에 정지 · 선을 잠깐 놓치면 하던 대로(HOLD), 6프레임 연속 놓치면 후진해서 다시 찾기 (아래 탈선 복귀 칸, 끄면 정지) · 25cm 안 감속, 15cm 안 정지 (아두이노도 함께 정지)<br>
 직진 보정: 차를 바닥에 놓고 '직진 시험' → 왼쪽으로 쏠리면 trim을 + 쪽, 오른쪽으로 쏠리면 − 쪽으로 (자동 저장, 다른 도구도 같은 값)<br>
 커브 세기(turn): 화살표만큼 안 꺾이면 올리기 (1.5 = 바퀴 속도 차이 1.5배, 라벨은 그대로) · 지그재그가 생기면 내리기<br>
 카메라 중심 보정: 차를 직선 선 한가운데 똑바로 두고 err가 0 근처가 되도록 center를 움직이기 (노란 선이 빨간 점에 오면 됨)</p>
