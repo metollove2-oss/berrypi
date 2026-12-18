@@ -1,0 +1,32 @@
+{
+  "version": "dl_lab v0",
+  "model_type": "classification",
+  "num_classes": 3,
+  "classes": [
+    "left",
+    "straight",
+    "right"
+  ],
+  "class_names_ko": [
+    "왼쪽",
+    "직진",
+    "오른쪽"
+  ],
+  "edges": [
+    0.25
+  ],
+  "steering_mode": "mean",
+  "class_steering": [
+    -0.567,
+    0.0,
+    0.568
+  ],
+  "crop_top_ratio": 0.4,
+  "input_width": 200,
+  "input_height": 66,
+  "sessions": [
+    "synth_3000"
+  ],
+  "val_loss": 0.1026,
+  "val_accuracy": 0.9583
+}

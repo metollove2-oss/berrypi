@@ -1,0 +1,37 @@
+{
+  "version": "dl_lab v0",
+  "model_type": "classification",
+  "num_classes": 3,
+  "classes": [
+    "left",
+    "straight",
+    "right"
+  ],
+  "class_names_ko": [
+    "왼쪽",
+    "직진",
+    "오른쪽"
+  ],
+  "edges": [
+    0.25
+  ],
+  "steering_mode": "mean",
+  "class_steering": [
+    -0.654,
+    0.0,
+    0.654
+  ],
+  "crop_top_ratio": 0.4,
+  "input_width": 200,
+  "input_height": 66,
+  "sessions": [
+    "20261127_124037_lab",
+    "20261127_124209_lab",
+    "20261127_124600_lab",
+    "20261127_124614_lab",
+    "20261127_124634_lab",
+    "20261127_124652_lab"
+  ],
+  "val_loss": 0.0881,
+  "val_accuracy": 0.9691
+}
